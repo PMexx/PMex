@@ -14,8 +14,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("PMex Launcher")]
 [assembly: AssemblyProduct("PMex")]
 [assembly: AssemblyDescription("PMex Portable Graphics, Performance, Profile & Language Launcher")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.0.1.0")]
+[assembly: AssemblyFileVersion("1.0.1.0")]
 
 namespace PMexLauncher
 {
@@ -225,6 +225,7 @@ namespace PMexLauncher
         readonly Label statusLabel;
 
         readonly Button playBtn;
+        readonly Button preloadBtn;
         readonly Button savesBtn;
         readonly Button logsBtn;
         readonly Button scBtn;
@@ -486,23 +487,36 @@ namespace PMexLauncher
             Controls.Add(statusLabel);
 
             // Action Bar (y = 570..612)
-            playBtn = MakeButton("LAUNCH GAME", true, 198, 40);
+            playBtn = MakeButton("LAUNCH GAME", true, 160, 40);
             playBtn.Location = new Point(padX, 570);
             playBtn.Click += delegate { LaunchGame(); };
             Controls.Add(playBtn);
 
-            savesBtn = MakeButton("Saves", false, 108, 36);
-            savesBtn.Location = new Point(padX + 208, 572);
+            preloadBtn = MakeButton("Preload Shaders", false, 148, 36);
+            preloadBtn.FlatAppearance.BorderColor = Accent;
+            preloadBtn.Location = new Point(padX + 168, 572);
+            preloadBtn.Click += delegate { PreloadShadersAsync(); };
+            preloadBtn.Enter += delegate
+            {
+                hintLabel.Text = T(
+                    "Tüm shader ve pipeline'ları oyuna girmeden önce önbelleğe (cache) hazırlar; ilk çalıştırmadaki takılmaları ciddi şekilde azaltır.",
+                    "Pre-translates all shaders and builds cached pipelines before launch, significantly reducing first-run stuttering."
+                );
+            };
+            Controls.Add(preloadBtn);
+
+            savesBtn = MakeButton("Saves", false, 82, 36);
+            savesBtn.Location = new Point(padX + 324, 572);
             savesBtn.Click += delegate { OpenDir(CurrentDataDir()); };
             Controls.Add(savesBtn);
 
-            logsBtn = MakeButton("Logs", false, 84, 36);
-            logsBtn.Location = new Point(padX + 324, 572);
+            logsBtn = MakeButton("Logs", false, 66, 36);
+            logsBtn.Location = new Point(padX + 412, 572);
             logsBtn.Click += delegate { OpenDir(Path.Combine(Store.HomeDir, "logs")); };
             Controls.Add(logsBtn);
 
-            scBtn = MakeButton("Desktop Shortcut", false, 150, 36);
-            scBtn.Location = new Point(padX + 416, 572);
+            scBtn = MakeButton("Shortcut", false, 98, 36);
+            scBtn.Location = new Point(padX + 484, 572);
             scBtn.Click += delegate
             {
                 customStatusText = CreateDesktopShortcut()
@@ -512,8 +526,8 @@ namespace PMexLauncher
             };
             Controls.Add(scBtn);
 
-            quitBtn = MakeButton("Close", false, 86, 36);
-            quitBtn.Location = new Point(padX + 574, 572);
+            quitBtn = MakeButton("Close", false, 72, 36);
+            quitBtn.Location = new Point(padX + 588, 572);
             quitBtn.Click += delegate { Close(); };
             Controls.Add(quitBtn);
 
@@ -590,9 +604,10 @@ namespace PMexLauncher
             tabAdvBtn.Text = T("Gelişmiş / Bellek", "Advanced / Memory");
 
             playBtn.Text = T("OYUNU BAŞLAT", "LAUNCH GAME");
-            savesBtn.Text = T("Kayıt Klasörü", "Saves");
+            preloadBtn.Text = T("Shader/PSO Hazırla", "Preload Shaders");
+            savesBtn.Text = T("Kayıtlar", "Saves");
             logsBtn.Text = T("Loglar", "Logs");
-            scBtn.Text = T("Masaüstü Kısayolu", "Desktop Shortcut");
+            scBtn.Text = T("Kısayol", "Shortcut");
             quitBtn.Text = T("Kapat", "Close");
 
             suppressEvents = true;
@@ -775,6 +790,8 @@ namespace PMexLauncher
             statusTrLbl.Text = hasTr ? T("TR Paket: OK", "TR Pack: OK") : T("TR Paket: Yok", "TR Pack: None");
             statusTrLbl.ForeColor = hasTr ? OkCol : TextDim;
 
+            playBtn.Enabled = !sdkBusy;
+            preloadBtn.Enabled = !sdkBusy;
             getDlssBtn.Enabled = !sdkBusy;
             getFsrBtn.Enabled = !sdkBusy;
         }
@@ -883,6 +900,146 @@ namespace PMexLauncher
                                 : T("AMD FSR 3 SDK indirildi ve hazır.", "AMD FSR 3 SDK downloaded and ready.");
                         else
                             customStatusText = T("SDK indirme tamamlanamadı (konsol çıktısını kontrol edin).", "SDK download did not complete (check console output).");
+                        RefreshSetupStatus();
+                        UpdateStatusLine();
+                    });
+                }
+                catch { }
+            });
+        }
+
+        void PreloadShadersAsync()
+        {
+            if (sdkBusy) return;
+            foreach (string procName in new string[] { "PMex", "victory" })
+            {
+                if (Process.GetProcessesByName(procName).Length > 0)
+                {
+                    MessageBox.Show(
+                        this,
+                        T(
+                            "Oyun şu anda zaten çalışıyor (" + procName + ".exe).\nÖn-derleme için önce açık olan oyun penceresini kapatın.",
+                            "Game is already running (" + procName + ".exe).\nClose the active window before preloading shaders."
+                        ),
+                        "PMex",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning
+                    );
+                    return;
+                }
+            }
+
+            string pmexExe = FindPmexExe();
+            if (pmexExe == null)
+            {
+                MessageBox.Show(
+                    this,
+                    T("PMex.exe bulunamadı.", "PMex.exe was not found."),
+                    "PMex",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error
+                );
+                return;
+            }
+
+            string gameExe = FindGameExe();
+            if (gameExe == null)
+            {
+                DialogResult pickRes = MessageBox.Show(
+                    this,
+                    T(
+                        "Shader ön-derleme için önce game_scarlett_master.exe dosyasını seçmelisiniz.\nŞimdi gözatmak ister misiniz?",
+                        "Select game_scarlett_master.exe first to locate the shader cache folder.\nBrowse now?"
+                    ),
+                    "PMex",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question
+                );
+                if (pickRes != DialogResult.Yes || !BrowseGameExe()) return;
+                gameExe = FindGameExe();
+                if (gameExe == null) return;
+            }
+
+            DialogResult confirm = MessageBox.Show(
+                this,
+                T(
+                    "Tüm shader ve pipeline'lar önceden derlenecek (ilk seferde birkaç dakika sürebilir; konsol penceresi kapatılırsa yapılanlar kaydedilir ve kaldığı yerden devam eder).\n\nBaşlatılsın mı?",
+                    "This will pre-translate all shaders and build cached pipelines (may take a few minutes on first run; progress is saved if you close the console window).\n\nStart now?"
+                ),
+                "PMex — " + T("Shader / PSO Hazırla", "Preload Shaders"),
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question
+            );
+            if (confirm != DialogResult.Yes) return;
+
+            string gameDir = Path.GetDirectoryName(gameExe);
+            string cacheDir = Path.Combine(Store.HomeDir, "cache");
+            string dataDir = CurrentDataDir();
+            string configToml = FindConfigToml();
+            string rtgiVal = SelectedVal("rtgi");
+            Directory.CreateDirectory(Store.HomeDir);
+            Directory.CreateDirectory(cacheDir);
+            Directory.CreateDirectory(dataDir);
+
+            sdkBusy = true;
+            RefreshSetupStatus();
+            customStatusText = T(
+                "Shader ve pipeline ön-derlemesi çalışıyor (konsol penceresini bekleyin)...",
+                "Preloading shaders and pipelines (please wait for the console window)..."
+            );
+            UpdateStatusLine();
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                bool ok = false;
+                int code = -1;
+                string err = null;
+                try
+                {
+                    ProcessStartInfo psi = new ProcessStartInfo(pmexExe, "preload \"" + gameDir + "\"");
+                    psi.WorkingDirectory = baseDir;
+                    psi.UseShellExecute = false;
+                    psi.EnvironmentVariables["VICTORY_HOME"] = Store.HomeDir;
+                    psi.EnvironmentVariables["VICTORY_GAME_DIR"] = gameDir;
+                    psi.EnvironmentVariables["VICTORY_CACHE_DIR"] = cacheDir;
+                    psi.EnvironmentVariables["VICTORY_DATA_DIR"] = dataDir;
+                    psi.EnvironmentVariables["VICTORY_PIPELINE_BOOK"] = "1";
+                    psi.EnvironmentVariables["VICTORY_ASYNC_PSO_SAVE"] = "1";
+                    psi.EnvironmentVariables["VICTORY_RTGI"] = rtgiVal;
+                    psi.EnvironmentVariables["VICTORY_THIN_BAKE"] = "2";
+                    if (configToml != null)
+                    {
+                        psi.EnvironmentVariables["VICTORY_CONFIG"] = configToml;
+                    }
+                    using (Process p = Process.Start(psi))
+                    {
+                        if (p != null)
+                        {
+                            p.WaitForExit();
+                            code = p.ExitCode;
+                            ok = code == 0;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    err = ex.Message;
+                }
+
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        sdkBusy = false;
+                        if (err != null)
+                            customStatusText = T("Shader ön-derleme hatası: ", "Shader preload error: ") + err;
+                        else if (ok)
+                            customStatusText = T("Shader ve pipeline ön-derlemesi tamamlandı!", "Shader and pipeline preload complete!");
+                        else
+                            customStatusText = T(
+                                "Ön-derleme durduruldu (yapılan kısım kaydedildi, kod: " + code + ").",
+                                "Preload stopped (progress saved, exit code: " + code + ")."
+                            );
                         RefreshSetupStatus();
                         UpdateStatusLine();
                     });

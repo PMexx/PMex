@@ -12,7 +12,8 @@
 2. Run **`PMexLauncher.exe`**.
 3. Switch between **TR / EN** at the top-right if desired, then click **`Browse...`** to select your `game_scarlett_master.exe` (also auto-detected if placed in `.\game\` or `..\game\`).
 4. Click **`Get DLSS`** (NVIDIA RTX) and/or **`Get FSR 3`** (RTX 20/30 or non-NVIDIA GPUs) right inside the launcher to fetch official upscaling/frame-generation DLLs (~70 MB / ~30 MB).
-5. Pick your resolution & console profile on the **General** tab and click **`LAUNCH GAME`**.
+5. *(Optional)* Click **`Preload Shaders`** (`Shader/PSO Hazırla`) before your first run to pre-translate shaders and warm cached pipelines (supports stopping and resuming).
+6. Pick your resolution & console profile on the **General** tab and click **`LAUNCH GAME`**.
 
 ### Recommended Profiles by GPU VRAM
 
