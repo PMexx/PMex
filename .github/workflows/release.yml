@@ -36,33 +36,34 @@ jobs:
           "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "RELEASE_ZIP=dist\PMex-Windows-x64-$tag.zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Publish GitHub Release
-        shell: powershell
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          $ErrorActionPreference = 'Continue'
           $tag = $env:RELEASE_TAG
           $zip = $env:RELEASE_ZIP
-          $notes = @"
-          ## PMex $tag (Windows x64 Portable)
-
-          ### Quick Start
-          1. Extract ``PMex-Windows-x64-$tag.zip`` to any folder.
-          2. Run ``PMexLauncher.exe`` (supports **TR / EN** toggle).
-          3. Click **Browse...** to select your ``game_scarlett_master.exe``.
-          4. Click **Get DLSS** and/or **Get FSR 3** inside the launcher to fetch official NVIDIA / AMD SDKs.
-          5. Pick your profile and click **LAUNCH GAME**.
-
-          ### Highlights
-          - Portable ``x86-64-v3`` (AVX2) build compatible across Intel Haswell+ and AMD Ryzen CPUs.
-          - Bilingual (TR/EN) 2-tab GUI Launcher with game picker, SDK status/downloaders, and automatic CPU thread scaling.
-          - Fused ``send::take`` pipeline (~9x faster Series X CPU upload path) and physical-RAM-aware residency management.
-          - Dynamic VRAM render-target reservation and Series X/S stability improvements.
-          "@
           $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
-          Set-Content -Path $notesFile -Value $notes -Encoding UTF8
-          gh release view $tag 2>$null
+          @(
+            "## PMex $tag (Windows x64 Portable)"
+            ""
+            "### Quick Start"
+            "1. Extract ``PMex-Windows-x64-$tag.zip`` to any folder."
+            "2. Run ``PMexLauncher.exe`` (supports **TR / EN** toggle)."
+            "3. Click **Browse...** to select your ``game_scarlett_master.exe``."
+            "4. Click **Get DLSS** and/or **Get FSR 3** inside the launcher to fetch official NVIDIA / AMD SDKs."
+            "5. Pick your profile and click **LAUNCH GAME**."
+            ""
+            "### Highlights"
+            "- Portable ``x86-64-v3`` (AVX2) build compatible across Intel Haswell+ and AMD Ryzen CPUs."
+            "- Bilingual (TR/EN) 2-tab GUI Launcher with game picker, SDK status/downloaders, and automatic CPU thread scaling."
+            "- Fused ``send::take`` pipeline (~9x faster Series X CPU upload path) and physical-RAM-aware residency management."
+            "- Dynamic VRAM render-target reservation and Series X/S stability improvements."
+          ) | Set-Content -Path $notesFile -Encoding UTF8
+          gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag $zip --clobber
           } else {
             gh release create $tag $zip --title "PMex $tag" --notes-file $notesFile
           }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
