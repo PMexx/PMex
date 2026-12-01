@@ -63,6 +63,11 @@ struct Clock {
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+pub(crate) fn advance_for_test(n: u64) {
+    FRAME.fetch_add(n, Ordering::Relaxed);
+}
+
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }

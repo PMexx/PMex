@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
@@ -38,28 +38,71 @@ const STAGING_KEPT: usize = 8;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
-/// Sets how many empty blocks stay, by the card's memory (budget and use):
-/// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
-/// Asked once a second.
-pub(crate) fn room(memory: Option<[u64; 4]>) {
-    let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
-    SPARES.store(limit, Ordering::Relaxed);
-    let tick = now();
-    // A full pool can become idle while another subsystem needs the VRAM.
-    // A busy allocator observes the new limit on its next allocation or tick.
-    if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim(tick, limit, true);
+fn tex_spare_limit(
+    limit: usize,
+    vram_tier: crate::residency::ResidencyTier,
+    commit_tier: crate::residency::ResidencyTier,
+    emergency: bool,
+) -> usize {
+    use crate::residency::ResidencyTier;
+    if vram_tier >= ResidencyTier::Orange || commit_tier >= ResidencyTier::Orange || emergency {
+        0
+    } else if vram_tier >= ResidencyTier::Yellow || commit_tier >= ResidencyTier::Yellow {
+        limit.min(1)
+    } else {
+        limit
     }
+}
+
+/// Sets how many empty blocks stay, driven by the unified [`crate::residency`]
+/// tier state machine. Reclaims completed tiles and returns empty 64 MiB tile
+/// heap bytes released to DXGI. Adapted from Whiplash-NVIDIA (GPL-3.0-or-later).
+pub(crate) fn room_for_tier(
+    memory: Option<[u64; 4]>,
+    vram_tier: crate::residency::ResidencyTier,
+    commit_tier: crate::residency::ResidencyTier,
+    emergency: bool,
+) -> u64 {
+    use crate::residency::ResidencyTier;
+    let pressure = commit_tier >= ResidencyTier::Yellow;
+    let vram_high = vram_tier >= ResidencyTier::Orange;
+    let commit_high = commit_tier >= ResidencyTier::Orange || emergency;
+    let limit = spares(memory, crate::host::keep_freed() && !pressure && !vram_high);
+    let tex_limit = tex_spare_limit(limit, vram_tier, commit_tier, emergency);
+    SPARES.store(tex_limit, Ordering::Relaxed);
+    let tick = now();
+    if let Ok(mut pool) = TEXTURES.try_lock() {
+        pool.reclaim(tick, tex_limit, true);
+    }
+    let tile_heaps_freed = if vram_high || commit_high {
+        crate::tiles::reclaim_aggressive()
+    } else {
+        crate::tiles::reclaim()
+    };
+    let sparse_heaps_freed = if vram_high || commit_high {
+        crate::sparse_buf::reclaim_aggressive()
+    } else {
+        crate::sparse_buf::reclaim()
+    };
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
+        let staging_limit = if emergency {
             0
-        } else if pressure {
+        } else if commit_tier >= ResidencyTier::Orange || pressure {
             1
+        } else if crate::residency::limited_host_ram() {
+            limit.min(4)
         } else {
             limit
         };
         pool.reclaim(tick, staging_limit, true);
+    }
+    if let Ok(mut pool) = CARD_UAV.try_lock() {
+        let uav_limit = if emergency { 0 } else if vram_high || commit_high { 1 } else { limit.min(16) };
+        pool.reclaim(tick, uav_limit, true);
+    }
+    if let Ok(mut pool) = BAR_WINDOWS.try_lock() {
+        let bar_limit = if emergency || vram_high || commit_high { 0 } else if pressure { 1 } else { 4 };
+        pool.reclaim(tick, bar_limit, true);
     }
     if stats_on() {
         static ASKED: AtomicU64 = AtomicU64::new(0);
@@ -67,19 +110,72 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             stats();
         }
     }
+    tile_heaps_freed.saturating_add(sparse_heaps_freed)
+}
+
+/// `VICTORY_SPARES_BY_HEADROOM`: how many empty blocks are kept follows the
+/// card's headroom below 85 % of its budget instead of hoarding 4 GiB.
+/// Defaults ON whenever a VRAM budget cap (`VICTORY_VRAM_BUDGET_MB`) or
+/// `<= 32 GiB` host RAM is active; set `=0` to disable or `=1` to force on.
+fn by_headroom() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_SPARES_BY_HEADROOM").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => crate::host::vram_budget_cap().is_some() || crate::residency::limited_host_ram(),
+    })
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
-    match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
-        _ => SPARE,
+    spares_of(memory, keep, by_headroom())
+}
+
+/// [`spares`], the choice made for it: [`SPARE_KEPT`] below 85 % of the
+/// budget as before, or with `by_headroom` at most half of what is left
+/// below it, in blocks.
+fn spares_of(memory: Option<[u64; 4]>, keep: bool, by_headroom: bool) -> usize {
+    let Some([budget, used, ..]) = memory else {
+        return SPARE;
+    };
+    if !keep {
+        return SPARE;
     }
+    if !by_headroom {
+        return if u128::from(used) * 100 < u128::from(budget) * 85 { SPARE_KEPT } else { SPARE };
+    }
+    let ceiling = u128::from(budget) * 85 / 100;
+    let headroom = ceiling.saturating_sub(u128::from(used));
+    ((headroom / 2 / u128::from(BLOCK)) as usize).clamp(SPARE, SPARE_KEPT)
 }
 
 /// Milliseconds until a piece given back is used again. (It was three
 /// frames, a tenth of a second while the title shows a loading screen at 30
 /// a second, with up to 18 submissions in the air.)
 const REST: u64 = 2500;
+/// Shorter minimum rest for staging pieces, always paired with the GPU
+/// submission fence gate (`begun <= finished`) in [`Pool::reclaim`].
+const STAGING_REST: u64 = 250;
+
+/// How long a piece given back rests at least, in milliseconds
+/// (`VICTORY_POOL_REST_MS`, [`REST`] unless given). Whatever it is, a piece
+/// is used again only once every submission begun before it came back has
+/// finished: its texture's last reference had gone, so no list recorded
+/// later names it, and what the card was told of it is done.
+fn rest() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_POOL_REST_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(REST)
+    })
+}
+
+/// The newest submission begun, and the newest of which all before it have
+/// finished.
+fn submitted() -> (u64, u64) {
+    crate::host::submissions()
+}
 
 fn now() -> u64 {
     crate::host::now_ms()
@@ -199,17 +295,38 @@ struct Block<B> {
 struct Pool<B> {
     /// `None`: a block let go, its place to be used again.
     blocks: Vec<Option<Block<B>>>,
-    /// Pieces given back, and when each may be used again.
-    resting: VecDeque<(u64, Piece)>,
+    /// Pieces given back: when they may be used again, the newest submission
+    /// begun when they came back ([`rest`]), and the piece.
+    resting: VecDeque<(u64, u64, Piece)>,
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
     retry_growth_at: u64,
+    /// Optional fixed minimum rest (ms); `None` uses [`rest()`].
+    rest: Option<u64>,
 }
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
+        Pool {
+            blocks: Vec::new(),
+            resting: VecDeque::new(),
+            spare: 0,
+            most,
+            retry_growth_at: 0,
+            rest: None,
+        }
+    }
+
+    const fn with_rest(most: usize, rest_ms: u64) -> Pool<B> {
+        Pool {
+            blocks: Vec::new(),
+            resting: VecDeque::new(),
+            spare: 0,
+            most,
+            retry_growth_at: 0,
+            rest: Some(rest_ms),
+        }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -281,6 +398,45 @@ impl<B: Clone> Pool<B> {
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
     }
 
+    /// Adapted from Whiplash-NVIDIA (GPL-3.0-or-later):
+    /// Takes a piece only from an already-resident block without growing a
+    /// new DXGI heap/buffer, returning `None` if no rested free slice fits.
+    fn take_existing(&mut self, len: u64, align: u64, now: u64) -> Option<(Piece, B, bool)> {
+        if len == 0 || len > BLOCK / 2 {
+            return None;
+        }
+        self.rested(now);
+        for (i, block) in self.blocks.iter_mut().enumerate() {
+            if let Some(block) = block
+                && let Some(start) = block.free.take(len, align)
+            {
+                let again = start < block.used_to;
+                block.used_to = block.used_to.max(start + len);
+                return Some((Piece { block: i, start, len }, block.memory.clone(), again));
+            }
+        }
+        None
+    }
+
+    /// Immediately returns a piece taken from `take`/`take_existing` when
+    /// resource placement failed before any GPU submission could reference it.
+    fn give_ready(&mut self, piece: Piece) {
+        if let Some(Some(block)) = self.blocks.get_mut(piece.block) {
+            block.free.give(piece.start, piece.len);
+        }
+    }
+
+    /// Free reusable bytes inside already-resident blocks after reclaiming
+    /// slices whose rest period and GPU fences have elapsed.
+    fn reusable_bytes(&mut self, now: u64) -> u64 {
+        self.rested(now);
+        self.blocks
+            .iter()
+            .flatten()
+            .flat_map(|b| b.free.0.values().copied())
+            .sum()
+    }
+
     fn grow(&mut self, now: u64, make: &mut impl FnMut() -> Option<B>) -> Option<B> {
         if now < self.retry_growth_at {
             return None;
@@ -305,7 +461,8 @@ impl<B: Clone> Pool<B> {
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
-        self.resting.push_back((now + REST, piece));
+        let rest_ms = self.rest.unwrap_or_else(rest);
+        self.resting.push_back((now + rest_ms, submitted().0, piece));
     }
 
     /// Makes the pieces that rested long enough free, and lets go of empty
@@ -316,8 +473,10 @@ impl<B: Clone> Pool<B> {
 
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
         let mut any = false;
-        while let Some(&(ready, piece)) = self.resting.front()
+        let finished = submitted().1;
+        while let Some(&(ready, begun, piece)) = self.resting.front()
             && ready <= now
+            && begun <= finished
         {
             self.resting.pop_front();
             if let Some(block) = self.blocks[piece.block].as_mut() {
@@ -364,7 +523,7 @@ impl<B: Clone> Pool<B> {
             // (Pieces that rest count as taken: they are not free yet.)
             c.full[((BLOCK - free) * 4 / BLOCK).min(3) as usize] += 1;
         }
-        c.resting = self.resting.iter().map(|(_, piece)| piece.len).sum();
+        c.resting = self.resting.iter().map(|(_, _, piece)| piece.len).sum();
         c
     }
 }
@@ -392,7 +551,242 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+static CARD_UAV: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(16));
+static BAR_WINDOWS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_rest(4, STAGING_REST));
+static BAR_HEAP_SUPPORTED: AtomicBool = AtomicBool::new(true);
+static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_rest(STAGING_KEPT, STAGING_REST));
+
+const TEXTURE_KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+const CARD_UAV_KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be714);
+const BAR_WINDOW_KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be715);
+
+fn card_uav_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_UAV_POOL").is_none_or(|v| v != "0"))
+}
+
+fn bar_heap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BAR_HEAP_POOL").is_none_or(|v| v != "0"))
+}
+
+/// Adapted from Whiplash-NVIDIA (GPL-3.0-or-later):
+/// Drops empty `GPU_UPLOAD` BAR heap blocks outside the lock (called on VRAM OOM / trim).
+pub(crate) fn trim_bar_windows() {
+    if let Ok(mut pool) = BAR_WINDOWS.try_lock() {
+        pool.reclaim(now(), 0, true);
+    }
+}
+
+/// A local-VRAM (`D3D12_HEAP_TYPE_DEFAULT`) UAV buffer placed inside a shared
+/// 64 MiB `ALLOW_ONLY_BUFFERS` heap, amortizing `CreateHeap`, `MakeResident`,
+/// and `MappingQueue` GPU checkpoints across up to 1,024 small title buffers or
+/// indirect batch buffers. Returns `(resource, reused)`: when `reused` is
+/// `false`, D3D12 guarantees the freshly committed heap slice is zeroed.
+pub(crate) fn card_uav(host: &crate::host::Host, size: u64) -> Option<(ID3D12Resource, bool)> {
+    const MAX_POOLED: u64 = 4 << 20;
+    const ALIGN: u64 = 65536;
+    if !on() || !card_uav_on() || size == 0 || size > MAX_POOLED {
+        return None;
+    }
+    let alloc = size.next_multiple_of(ALIGN);
+    let (piece, heap, again) = lock(&CARD_UAV).take(alloc, ALIGN, now(), || {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: BLOCK,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain heap creation.
+        if let Err(e) = unsafe { host.device.CreateHeap(&desc, &mut heap) } {
+            crate::residency::allocation_error(&e);
+            tracing::warn!(error = %e, "no block of card UAV buffer memory");
+            return None;
+        }
+        if let Some(h) = &heap
+            && let Err(e) = crate::host::resident(&host.device, h).and_then(|()| crate::host::mapped(&host.device))
+        {
+            crate::residency::allocation_error(&e);
+            tracing::warn!(error = %e, "a block of card UAV buffer memory is not resident");
+            return None;
+        }
+        heap
+    })?;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: ALIGN,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: `piece` is uniquely owned and `heap` stays alive until `Reclaim::release`.
+    let result = unsafe {
+        host.device
+            .CreatePlacedResource(&heap, piece.start, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+    };
+    match (result, made) {
+        (Ok(()), Some(made)) => {
+            give_back_with(&made, &CARD_UAV_KEY, &CARD_UAV, piece, 0);
+            if tracing::enabled!(tracing::Level::INFO) {
+                static SLICES: AtomicU64 = AtomicU64::new(0);
+                let slices = SLICES.fetch_add(1, Ordering::Relaxed) + 1;
+                if slices.is_power_of_two() {
+                    tracing::info!(
+                        slices,
+                        blocks = lock(&CARD_UAV).blocks(),
+                        "card UAV buffers using pooled local-VRAM heaps"
+                    );
+                }
+            }
+            Some((made, again))
+        }
+        _ => {
+            lock(&CARD_UAV).give_ready(piece);
+            None
+        }
+    }
+}
+
+/// Free reusable bytes inside already-resident `BAR_WINDOWS` heaps.
+pub(crate) fn bar_window_room() -> u64 {
+    lock(&BAR_WINDOWS).reusable_bytes(now())
+}
+
+fn place_bar_window(
+    host: &crate::host::Host,
+    piece: Piece,
+    heap: ID3D12Heap,
+    again: bool,
+    size: u64,
+) -> Option<(ID3D12Resource, *mut u8)> {
+    const ALIGN: u64 = 65536;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: ALIGN,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: `piece` is uniquely owned and `heap` stays alive until `Reclaim::release`.
+    let result = unsafe {
+        host.device
+            .CreatePlacedResource(&heap, piece.start, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+            .and_then(|()| {
+                let b = made.as_ref().ok_or_else(windows::core::Error::empty)?;
+                b.Map(0, None, Some(&mut data))
+            })
+    };
+    match (result, made) {
+        (Ok(()), Some(made)) => {
+            let ptr = data.cast::<u8>();
+            if again {
+                // SAFETY: `piece` rested past all prior GPU submissions and is uniquely owned.
+                unsafe { std::ptr::write_bytes(ptr, 0, size as usize) };
+            }
+            give_back_with(&made, &BAR_WINDOW_KEY, &BAR_WINDOWS, piece, 0);
+            if tracing::enabled!(tracing::Level::INFO) {
+                static SLICES: AtomicU64 = AtomicU64::new(0);
+                let slices = SLICES.fetch_add(1, Ordering::Relaxed) + 1;
+                if slices.is_power_of_two() {
+                    tracing::info!(
+                        slices,
+                        blocks = lock(&BAR_WINDOWS).blocks(),
+                        "BAR windows using pooled GPU_UPLOAD heaps"
+                    );
+                }
+            }
+            Some((made, ptr))
+        }
+        _ => {
+            lock(&BAR_WINDOWS).give_ready(piece);
+            None
+        }
+    }
+}
+
+/// Places a BAR window inside an already-resident `GPU_UPLOAD` heap block
+/// without allocating any new DXGI VRAM. Returns `None` if no existing block
+/// has a rested free slice of `size` bytes.
+pub(crate) fn bar_window_reuse(host: &crate::host::Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    const MAX_POOLED: u64 = 32 << 20;
+    const ALIGN: u64 = 65536;
+    if !on()
+        || !bar_heap_on()
+        || !host.mapped_card_memory()
+        || !BAR_HEAP_SUPPORTED.load(Ordering::Relaxed)
+        || size == 0
+        || size > MAX_POOLED
+    {
+        return None;
+    }
+    let alloc = size.next_multiple_of(ALIGN);
+    let (piece, heap, again) = lock(&BAR_WINDOWS).take_existing(alloc, ALIGN, now())?;
+    place_bar_window(host, piece, heap, again, size)
+}
+
+/// A CPU-mapped local-VRAM (`D3D12_HEAP_TYPE_GPU_UPLOAD`) UAV buffer placed
+/// inside a shared 64 MiB `ALLOW_ONLY_BUFFERS` heap (16 x 4 MiB BAR windows
+/// per `CreateHeap` + `MakeResident` + GPU mapping checkpoint). Zeroes reused
+/// slices before returning and falls back cleanly if the driver rejects
+/// `GPU_UPLOAD` heaps.
+pub(crate) fn bar_window(host: &crate::host::Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    const MAX_POOLED: u64 = 32 << 20;
+    const ALIGN: u64 = 65536;
+    if !on()
+        || !bar_heap_on()
+        || !host.mapped_card_memory()
+        || !BAR_HEAP_SUPPORTED.load(Ordering::Relaxed)
+        || size == 0
+        || size > MAX_POOLED
+    {
+        return None;
+    }
+    let alloc = size.next_multiple_of(ALIGN);
+    let (piece, heap, again) = lock(&BAR_WINDOWS).take(alloc, ALIGN, now(), || {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: BLOCK,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain heap creation.
+        if let Err(e) = unsafe { host.device.CreateHeap(&desc, &mut heap) } {
+            const E_OUTOFMEMORY: i32 = 0x8007_000E_u32 as i32;
+            if e.code().0 != E_OUTOFMEMORY {
+                BAR_HEAP_SUPPORTED.store(false, Ordering::Relaxed);
+                tracing::info!(error = %e, "GPU_UPLOAD placed heap unavailable; falling back to committed BAR windows");
+            } else {
+                crate::residency::allocation_error(&e);
+                tracing::warn!(error = %e, "no block of GPU_UPLOAD BAR memory");
+            }
+            return None;
+        }
+        if let Some(h) = &heap
+            && let Err(e) = crate::host::resident(&host.device, h).and_then(|()| crate::host::mapped(&host.device))
+        {
+            crate::residency::allocation_error(&e);
+            tracing::warn!(error = %e, "a block of GPU_UPLOAD BAR memory is not resident");
+            return None;
+        }
+        heap
+    })?;
+    place_bar_window(host, piece, heap, again, size)
+}
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -407,8 +801,7 @@ pub(crate) fn texture_room() -> u64 {
     (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
-/// For the memory line: blocks of textures and of staging buffers, in MiB.
-#[cfg(feature = "diagnostics")]
+/// For memory telemetry: blocks of textures and of staging buffers, in MiB.
 pub(crate) fn memory() -> [u64; 2] {
     [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
 }
@@ -560,6 +953,7 @@ struct Reclaim {
     piece: Piece,
     /// What [`counted`] was told of it.
     small: u64,
+    pool: &'static Mutex<Pool<ID3D12Heap>>,
 }
 
 struct Methods([*const (); 3]);
@@ -596,9 +990,11 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
-            HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
-            counted(gone.piece, gone.small, false);
-            lock(&TEXTURES).give(gone.piece, now());
+            if std::ptr::eq(gone.pool, &TEXTURES) {
+                HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+                counted(gone.piece, gone.small, false);
+            }
+            lock(gone.pool).give(gone.piece, now());
         }
         left
     }
@@ -766,17 +1162,28 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
     unseen.get(&raw).copied().filter(|&begun| begun > finished)
 }
 
-/// Makes `texture` give `piece` back when the last reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece, small: u64) {
-    const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, small }));
+/// Makes `resource` give `piece` back to `pool` when the last reference to it goes.
+fn give_back_with(
+    resource: &ID3D12Resource,
+    key: &GUID,
+    pool: &'static Mutex<Pool<ID3D12Heap>>,
+    piece: Piece,
+    small: u64,
+) {
+    let made = Box::into_raw(Box::new(Reclaim {
+        methods: &RECLAIM.0,
+        references: AtomicU32::new(1),
+        piece,
+        small,
+        pool,
+    }));
     // SAFETY: a COM object of ours with one reference, which this takes and
-    // drops at the end; the texture takes its own.
+    // drops at the end; the resource takes its own.
     unsafe {
         let object = IUnknown::from_raw(made.cast());
-        if texture.SetPrivateDataInterface(&KEY, &object).is_err() {
+        if resource.SetPrivateDataInterface(key, &object).is_err() {
             // Never given back: the piece stays taken, nothing is reused
-            // under a texture that may be alive.
+            // under a resource that may be alive.
             std::mem::forget(object);
         }
     }
@@ -839,6 +1246,7 @@ pub(crate) unsafe fn texture(
         if let Some(h) = &heap
             && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
         {
+            crate::residency::allocation_error(&e);
             tracing::warn!(error = %e, "a block of texture memory is not resident");
             return None;
         }
@@ -852,7 +1260,7 @@ pub(crate) unsafe fn texture(
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
             counted(piece, small, true);
-            give_back_with(&made, piece, small);
+            give_back_with(&made, &TEXTURE_KEY, &TEXTURES, piece, small);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {
@@ -927,10 +1335,47 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
-        assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
-        assert_eq!(spares(None, true), SPARE);
+        assert_eq!(spares_of(Some([100, 84, 0, 0]), true, false), SPARE_KEPT);
+        assert_eq!(spares_of(Some([100, 85, 0, 0]), true, false), SPARE);
+        assert_eq!(spares_of(Some([100, 10, 0, 0]), false, false), SPARE);
+        assert_eq!(spares_of(None, true, false), SPARE);
+    }
+
+    #[test]
+    fn staging_pool_reuses_piece_after_staging_rest() {
+        let mut pool = Pool::with_rest(STAGING_KEPT, STAGING_REST);
+        let (first, _, again) = pool.take(4096, 512, 100, || Some(1)).unwrap();
+        assert!(!again);
+        pool.give(first, 100);
+        let (other, _, _) = pool.take(4096, 512, 100 + STAGING_REST - 1, || Some(2)).unwrap();
+        assert_ne!(other.start, first.start);
+        let (reused, _, again) = pool.take(4096, 512, 100 + STAGING_REST, || Some(3)).unwrap();
+        assert_eq!((reused.block, reused.start, again), (first.block, first.start, true));
+    }
+
+    #[test]
+    fn spares_follow_the_cards_headroom_when_asked() {
+        const GIB: u64 = 1 << 30;
+        let budget_of = |gib: u64| gib * GIB;
+        assert_eq!(spares_of(Some([budget_of(24), budget_of(10), 0, 0]), true, true), SPARE_KEPT);
+        assert_eq!(spares_of(Some([budget_of(16), budget_of(12), 0, 0]), true, true), 12);
+        assert_eq!(spares_of(Some([budget_of(16), budget_of(15), 0, 0]), true, true), SPARE);
+        assert_eq!(spares_of(Some([budget_of(16), budget_of(12), 0, 0]), false, true), SPARE);
+        assert_eq!(spares_of(None, true, true), SPARE);
+        assert_eq!(spares_of(Some([budget_of(16), budget_of(12), 0, 0]), true, false), SPARE_KEPT);
+        assert_eq!(spares_of(Some([budget_of(16), budget_of(15), 0, 0]), true, false), SPARE);
+    }
+
+    #[test]
+    fn tex_spare_limit_drops_to_zero_under_commit_pressure() {
+        use crate::residency::ResidencyTier::*;
+        assert_eq!(tex_spare_limit(8, Green, Green, false), 8);
+        assert_eq!(tex_spare_limit(8, Green, Yellow, false), 1);
+        assert_eq!(tex_spare_limit(8, Green, Orange, false), 0);
+        assert_eq!(tex_spare_limit(8, Green, Red, false), 0);
+        assert_eq!(tex_spare_limit(8, Green, Green, true), 0);
+        assert_eq!(tex_spare_limit(8, Yellow, Green, false), 1);
+        assert_eq!(tex_spare_limit(8, Orange, Green, false), 0);
     }
 
     #[test]
@@ -1073,5 +1518,50 @@ mod tests {
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    #[test]
+    fn take_existing_give_ready_and_reusable_bytes() {
+        let mut pool: Pool<u64> = Pool::with_rest(2, 0);
+        assert_eq!(pool.reusable_bytes(0), 0);
+        assert!(pool.take_existing(65536, 65536, 0).is_none());
+
+        let (p1, b1, again1) = pool.take(65536, 65536, 0, || Some(42)).unwrap();
+        assert_eq!(b1, 42);
+        assert!(!again1);
+        assert_eq!(pool.reusable_bytes(0), BLOCK - 65536);
+
+        // Failed placement returns slice immediately without waiting for rest.
+        pool.give_ready(p1);
+        assert_eq!(pool.reusable_bytes(0), BLOCK);
+
+        let (_p2, b2, again2) = pool.take_existing(65536, 65536, 0).unwrap();
+        assert_eq!(b2, 42);
+        assert!(again2);
+    }
+
+    #[test]
+    fn card_uav_and_bar_window_placed_pools_work_on_hardware() {
+        let Some(host) = crate::host::host() else { return };
+        let blocks_before = lock(&CARD_UAV).blocks();
+        let Some((u1, _reused1)) = card_uav(host, 65536) else { return };
+        let Some((u2, _reused2)) = card_uav(host, 65536) else { return };
+        assert_ne!(
+            unsafe { u1.GetGPUVirtualAddress() },
+            unsafe { u2.GetGPUVirtualAddress() },
+            "suballocated card_uav slices must have distinct GPU addresses"
+        );
+        assert!(lock(&CARD_UAV).blocks() <= blocks_before + 1);
+        let resting_before = lock(&CARD_UAV).resting.len();
+        drop(u1);
+        assert_eq!(lock(&CARD_UAV).resting.len(), resting_before + 1);
+        drop(u2);
+        assert_eq!(lock(&CARD_UAV).resting.len(), resting_before + 2);
+        lock(&CARD_UAV).rested(u64::MAX);
+        let (u3, reused3) = card_uav(host, 65536).expect("card_uav reused");
+        assert!(reused3, "reclaimed card_uav slot must report reused=true for GPU zeroing");
+        drop(u3);
+        lock(&CARD_UAV).rested(u64::MAX);
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 }

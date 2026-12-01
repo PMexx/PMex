@@ -18,6 +18,121 @@
 #[cfg(windows)]
 mod ahead;
 mod ambient;
+
+/// Which allocator our own blocks come from when built with `mimalloc`
+/// (adapted from Whiplash-NVIDIA, GPL-3.0-or-later): mimalloc, whose threads
+/// each keep free blocks of their own (the default), or the system's process
+/// heap (`VICTORY_HEAP=system`). Decided once at the first allocation without
+/// allocating by reading the environment into the stack, so every block always
+/// returns to the allocator that made it.
+#[cfg(feature = "mimalloc")]
+#[inline]
+fn use_mimalloc() -> bool {
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+        static WHICH: AtomicU8 = AtomicU8::new(0);
+        match WHICH.load(Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn GetEnvironmentVariableW(
+                        name: *const u16,
+                        buffer: *mut u16,
+                        size: u32,
+                    ) -> u32;
+                }
+                const NAME: [u16; 13] = {
+                    let text = b"VICTORY_HEAP\0";
+                    let mut wide = [0u16; 13];
+                    let mut i = 0;
+                    while i < text.len() {
+                        wide[i] = text[i] as u16;
+                        i += 1;
+                    }
+                    wide
+                };
+                let mut value = [0u16; 16];
+                // SAFETY: a NUL-terminated name, a stack buffer of ours and its length.
+                let n = unsafe {
+                    GetEnvironmentVariableW(NAME.as_ptr(), value.as_mut_ptr(), value.len() as u32)
+                } as usize;
+                let system = n == 6
+                    && value[..6]
+                        .iter()
+                        .zip(b"system")
+                        .all(|(&w, &b)| w == u16::from(b));
+                // Threads racing here read the same process environment.
+                WHICH.store(if system { 1 } else { 2 }, Relaxed);
+                !system
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// Allocator delegating permanently to `mimalloc::MiMalloc` or
+/// `std::alloc::System` based on [`use_mimalloc`].
+#[cfg(feature = "mimalloc")]
+pub(crate) struct SwitchAlloc;
+
+// SAFETY: every call forwards unchanged to one fixed allocator chosen once for
+// the lifetime of the process by `use_mimalloc()`.
+#[cfg(feature = "mimalloc")]
+unsafe impl std::alloc::GlobalAlloc for SwitchAlloc {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        if use_mimalloc() {
+            // SAFETY: caller's contract passed on.
+            unsafe { mimalloc::MiMalloc.alloc(layout) }
+        } else {
+            // SAFETY: caller's contract passed on.
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        if use_mimalloc() {
+            // SAFETY: caller's contract passed on.
+            unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) }
+        } else {
+            // SAFETY: caller's contract passed on.
+            unsafe { std::alloc::System.alloc_zeroed(layout) }
+        }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        if use_mimalloc() {
+            // SAFETY: caller's contract passed on.
+            unsafe { mimalloc::MiMalloc.dealloc(ptr, layout) };
+        } else {
+            // SAFETY: caller's contract passed on.
+            unsafe { std::alloc::System.dealloc(ptr, layout) };
+        }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        if use_mimalloc() {
+            // SAFETY: caller's contract passed on.
+            unsafe { mimalloc::MiMalloc.realloc(ptr, layout, new_size) }
+        } else {
+            // SAFETY: caller's contract passed on.
+            unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
+        }
+    }
+}
+
+/// Release builds with the `mimalloc` feature: the Rust side allocates through
+/// mimalloc by default (`VICTORY_HEAP=system` restores the process heap).
+/// Diagnostics builds count every block through `copystat`'s allocator, which
+/// wraps `SwitchAlloc` too.
+#[cfg(all(feature = "mimalloc", not(all(windows, feature = "diagnostics"))))]
+#[global_allocator]
+static HEAP: SwitchAlloc = SwitchAlloc;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
@@ -36,8 +151,13 @@ mod draw;
 pub mod dxgi;
 #[cfg(windows)]
 mod external;
+mod fast;
 pub mod fence;
 pub mod frame;
+#[cfg(windows)]
+mod gpu_owned;
+#[cfg(windows)]
+mod gpu_ro;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
@@ -86,6 +206,8 @@ mod memory;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
+mod sparse_buf;
+#[cfg(windows)]
 mod tiles;
 pub mod signature;
 #[cfg(windows)]
@@ -108,7 +230,7 @@ mod watch;
 mod texback;
 
 #[cfg(windows)]
-pub use host::on_failure;
+pub use host::{TITLE_PAGES, on_failure};
 /// Reserves the address space for memory shaders read by address; call it
 /// first thing, before the process's other allocations can fill [4 GiB, 2^37).
 #[cfg(windows)]
@@ -131,6 +253,8 @@ pub fn frame_phase() -> u32 {
 pub fn frames_begun() -> u64 {
     frame::current()
 }
+#[cfg(windows)]
+pub use gpu_ro::set_range as title_memory_gpu_readonly;
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]

@@ -1,44 +1,49 @@
 # PMex
 
-**PMex** is a Windows x64 compatibility layer and DirectX 12 translation runtime written in Rust for running Xbox Series X|S titles on PC. It combines SSRTGI lighting, Foxhound visual enhancements, NVIDIA DLSS / AMD FSR 3 Frame Generation, native PC Mouse & WASD controls, Turkish localization, a Windows GUI Launcher, and extensive CPU/GPU submission-pipeline optimizations.
+**PMex** is a Windows x64 compatibility layer and DirectX 12 translation runtime written in Rust for running Xbox Series X|S titles on PC. It combines SSRTGI lighting, Foxhound visual enhancements, NVIDIA DLSS / AMD FSR 3 Frame Generation, native PC Mouse & WASD controls, optional Turkish localization, a portable bilingual (TR/EN) GUI Launcher, and extensive CPU/GPU/memory optimizations.
 
-> **Asset Policy:** This repository contains **source code only**. No game files, copyrighted assets, compiled binaries, or proprietary NVIDIA/AMD SDK DLLs are included. Users must supply their own legally obtained title files and fetch Streamline / FidelityFX libraries directly from NVIDIA / AMD using the included scripts.
+> **Asset Policy:** This repository contains **source code only**. No game files, copyrighted assets, compiled binaries, or proprietary NVIDIA/AMD SDK DLLs are included. Users must supply their own legally obtained title files and fetch Streamline / FidelityFX libraries directly from NVIDIA / AMD using the launcher or included scripts.
+
+---
+
+## Quick Start (Prebuilt GitHub Release)
+
+1. Download **`PMex-Windows-x64-*.zip`** from the [Releases](../../releases) page and extract it to any folder (e.g. `D:\PMex\`).
+2. Run **`PMexLauncher.exe`**.
+3. Switch between **TR / EN** at the top-right if desired, then click **`Browse...`** to select your `game_scarlett_master.exe` (also auto-detected if placed in `.\game\` or `..\game\`).
+4. Click **`Get DLSS`** (NVIDIA RTX) and/or **`Get FSR 3`** (RTX 20/30 or non-NVIDIA GPUs) right inside the launcher to fetch official upscaling/frame-generation DLLs (~70 MB / ~30 MB).
+5. Pick your resolution & console profile on the **General** tab and click **`LAUNCH GAME`**.
+
+### Recommended Profiles by GPU VRAM
+
+| GPU VRAM | Recommended Profile | Notes |
+| --- | --- | --- |
+| **8 GB VRAM** | **Series S (1080p)** | Lowest VRAM usage, smooth 50–60+ FPS with 2x Frame Gen |
+| **10–12 GB VRAM** | **Series X (1080p → 1440p)** + DLSS Balanced/Quality | Crisp Series X visuals & shadows while leaving ~1–1.5 GB VRAM headroom |
+| **12+ / 16 GB+ VRAM** | **Series X (Native 1440p or 4K)** | Full native Series X detail; enable Fullscreen for stable DLSS Frame Gen |
 
 ---
 
 ## Key Features
 
-- **Visuals & Lighting**
-  - **PMex SSRTGI** (`VICTORY_RTGI=1`): 6-direction GTAO + ray-marched indirect global illumination with configurable ambient balance (`VICTORY_AMBIENT`).
-  - **Foxhound Visual Pipeline**: Enhanced color/texture fidelity (`VICTORY_THIN_BAKE=2`) with memory protection.
-  - **Console Profiles**: Series X (`1440p Native`, `1080p → 1440p`, `4K`) and Series S (`1080p` low-VRAM profile).
-- **Upscaling & Frame Generation**
-  - **NVIDIA DLSS Super Resolution**: `Quality`, `Balanced`, `Performance`, and `DLAA`.
-  - **NVIDIA DLSS Frame Generation** (RTX 40: `2x`; RTX 50: up to `6x`) and **AMD FSR 3 Frame Generation** (up to `2x` on RTX 20/30 and non-NVIDIA GPUs).
-  - Live in-game **F1** settings overlay synced with `%LOCALAPPDATA%\PMex\victory-settings.txt`.
-- **Controls & Localization**
-  - **Native PC Mouse Look + WASD** (`VICTORY_MOUSE_LOOK=1`, configurable sensitivity).
-  - **Turkish Localization** (`VICTORY_TURKISH=1`, `crates/victory-hle/src/modules/turkish.rs`).
-  - **Multi-Profile Saves**: Switchable independent save profiles from the launcher.
-- **PMex Launcher GUI & CLI**
-  - Windows Forms launcher (`launcher/PMexLauncher.cs`) for configuring console profile, resolution, DLSS, Frame Generation, RTGI, VRAM limit, Turkish localization, save profiles, and desktop shortcuts.
-  - PowerShell CLI launcher (`run-pmex.ps1`) for scripted runs and shader pre-warming.
-- **CPU / GPU Performance Optimizations**
-  - Release profile built with Thin LTO (`Cargo.toml`) and `-C target-cpu=native` (`.cargo/config.toml`).
-  - Single-pass `GetWriteWatch` (`watch::ask_once`) and lock-free `JournalRead` reuse across `Batch::refresh_front` and `Shadow::update_try_in`.
-  - Batched descriptor/constant buffer slot allocation (`HostHeap::constant_at_batch`) and `O(log N)` prefix-max `WriterIndex` in `card_steps`.
-  - Off-thread command allocator/list pre-resetting, dynamic parallel refresh chunking, offloaded `sweep`/`bury` threads, and bounded texture pass budgeting (`VICTORY_TEXSPK_PASS_MS=5`).
-  - Persistent shader & PSO pre-warming (`VICTORY_PIPELINE_BOOK=1`, `PMex.exe warm`).
-
----
-
-## Frame Generation Compatibility
-
-| GPU | Frame Generation | Notes |
-| --- | --- | --- |
-| **GeForce RTX 40 / RTX 50** | **DLSS Frame Generation** | `2x` on RTX 40; up to `6x` on RTX 50 |
-| **GeForce RTX 20 / RTX 30** | **AMD FSR 3 Frame Generation** | Up to `2x`; DLSS Super Resolution still supported |
-| **Other GPUs (no DLSS)** | **AMD FSR 3 Frame Generation** | Up to `2x` (Series S profile recommended) |
+- **Portable Bilingual GUI Launcher (`launcher/PMexLauncher.cs`)**
+  - Clean 2-tab (**General** & **Advanced / Memory**) DPI-aware Windows Forms UI in **Turkish & English**.
+  - Built-in **`Browse...`** game executable picker + smart auto-detection (`launcher-ui.ini`, `victory.toml`, `.\game\`, `..\game\`).
+  - Live setup status bar (`PMex.exe`, `DLSS`, `FSR 3`, `TR Pack`) with 1-click SDK installers (`PMex.exe get-dlss` / `get-fsr`).
+  - **Automatic CPU thread scaling** from your logical core count (`auto` / `low` / `medium` / `high`) so mid-range and 6–8 core CPUs are not oversubscribed.
+- **Visuals, Lighting & Frame Generation**
+  - **PMex SSRTGI** (`VICTORY_RTGI=1`): 6-direction (or 12-dir Ultra) GTAO + ray-marched indirect global illumination with configurable ambient balance (`VICTORY_AMBIENT`). Toggleable live in-game via **`F1`**.
+  - **Foxhound Visual Pipeline**: Enhanced color/texture fidelity (`VICTORY_THIN_BAKE=2`) and on-demand mip streaming (`VICTORY_LEVELS_ON_DEMAND=1`).
+  - **NVIDIA DLSS Super Resolution & Frame Generation** (RTX 40: `2x`; RTX 50: up to `6x`) + **AMD FSR 3 Frame Generation** (`2x`).
+- **Controls, Localization & Saves**
+  - **Native PC Mouse Look + WASD** (`VICTORY_MOUSE_LOOK=1`).
+  - **Live Turkish Localization** (`VICTORY_TURKISH=1`, `crates/victory-hle/src/modules/turkish.rs`) when `overrides.pack` is present under `%LOCALAPPDATA%\victory\turkish-pack\` or alongside the launcher.
+  - **Multi-Profile Saves** with automatic pre-launch backups (`%USERPROFILE%\pmex-save-backups`).
+- **CPU, GPU & Host RAM Optimizations**
+  - Portable **`x86-64-v3`** (AVX2) release target in `.cargo/config.toml` so prebuilt binaries run across Intel Haswell+ and AMD Ryzen CPUs without illegal-instruction crashes.
+  - Fused `send::take` copy/scatter pipeline with reused `WRITE_BACK` staging and 8 MiB bucketed growth (cut Series X `send::take` CPU cost from `34.25 ms` to `2.8–3.9 ms/frame`).
+  - Physical-RAM-aware `residency` cascade (`avail_phys`-triggered `Yellow`/`Orange` tiers, bounded `pc_room` shared L0 cap, and untrimmed snapshot/scratch pool reclamation).
+  - Single-pass `GetWriteWatch` (`watch::ask_once`), lock-free `JournalRead` reuse, off-thread command pre-resetting, and dynamic render-target VRAM reservation.
 
 ---
 
@@ -46,22 +51,10 @@
 
 Measured on **AMD Ryzen 9 7900X + NVIDIA GeForce RTX 4070 SUPER (12 GB)** (Windows 11 x64) with **PMex SSRTGI (`VICTORY_RTGI=1`)**, **Foxhound (`VICTORY_THIN_BAKE=2`)**, and **Turkish Localization** enabled:
 
-### Live Gameplay Telemetry
-
-| Profile & Settings | Typical Gameplay (`p50`) | Light / Medium Scenes | Heavy Scenes (`8k–11.5k` draws) | Notes |
-| --- | --- | --- | --- | --- |
-| **Series S (`1080p`, DLSS Quality, DLSS FG 2x)** | **~54 FPS** (`26.9` base) | **58–63 FPS** (`29–31.7` base) | **32–40 FPS** (`16–20` base) | 5-min continuous run: `0` memory leaks, `0` VRAM out-of-room warnings, `53°C` GPU (`~90 W`) |
-| **Series X (`1440p Native`, DLSS Balanced, FG Off)** | **24–28.6 FPS** native | **28–30 FPS** native | **19–23 FPS** native | `submitting thread` `p50 = 32.7 ms` (min `24.8 ms`); **~45–55+ FPS** with DLSS FG 2x |
-
-### Key Optimization Gains (CPU / GPU Submission Pipeline)
-
-| Subsystem | Before | After | Optimization |
-| --- | --- | --- | --- |
-| Texture pass spikes (`texspk`) | ~`21.5 ms` | **`1.0–4.5 ms`** | Bounded pass budget (`VICTORY_TEXSPK_PASS_MS=5`) & non-blocking pass guard |
-| Card-step planning (`plan`) | `4.2–8.2 ms` | **`1.9–2.4 ms`** | `O(log N)` prefix-max `WriterIndex` & batched constant slots (`HostHeap::constant_at_batch`) |
-| `card_steps` sync refusals | Frequent stalls | **`0.00 / frame`** | Expanded scratch capacity (`8 MiB` / `32k`) & off-thread pre-reset |
-| Write-watch queries (`ww`) | `4.5 ms` | **`3.2–3.7 ms`** | Single-pass `watch::ask_once` & lock-free `JournalRead` reuse |
-| Command-list preludes (`prel`) | `3.7–11.5 ms` | **`2.2–2.5 ms` (`p50`)** | Off-thread command allocator + list pre-reset |
+| Profile & Settings | Typical Gameplay (`p50`) | Notes |
+| --- | --- | --- |
+| **Series S (`1080p`, DLSS Quality, DLSS FG 2x)** | **~54 FPS** (`58–63 FPS` light scenes) | Lowest VRAM pressure, ideal for 8 GB GPUs |
+| **Series X (`1080p → 1440p`, DLSS Balanced, DLSS FG 2x)** | **~44–49 FPS** (`21–24.6` base; `57–68 FPS` light) | `send::take` reduced from `34.25 ms` to `2.8–3.9 ms/frame`; `Orange` VRAM (`~89%`) |
 
 ---
 
@@ -72,43 +65,37 @@ Measured on **AMD Ryzen 9 7900X + NVIDIA GeForce RTX 4070 SUPER (12 GB)** (Windo
 - Rust toolchain (pinned in `rust-toolchain.toml`)
 - Visual Studio Build Tools (MSVC x64)
 
-### 1. Build the Runtime
+### 1. Build Portable Release & Archive (Recommended)
 ```powershell
-cargo build --release -p victory
+.\scripts\package-release.ps1 -Version v1.0.0
 ```
-Copy `target\release\victory.exe` to `bin\PMex.exe` (and `bin\victory.exe` if using helper scripts).
+This builds `victory.exe` with `-C target-cpu=x86-64-v3`, compiles `launcher\PMexLauncher.cs` with Windows `.NET csc.exe`, packages a clean `dist\PMex-Windows-x64-v1.0.0.zip`, and updates `bin\`.
 
-### 2. Optional: Build the GUI Launcher
-Using the built-in Windows .NET C# compiler (`csc.exe`):
+### 2. Manual Build (Advanced)
 ```powershell
+cargo build --release --locked -p victory
 & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" `
   /target:winexe /optimize+ /out:bin\PMexLauncher.exe `
   /r:System.Windows.Forms.dll /r:System.Drawing.dll `
   launcher\PMexLauncher.cs
 ```
+*(Optional for local-only builds on your own machine: `$env:RUSTFLAGS = "-C target-cpu=native"`.)*
 
-### 3. Fetch Upscaling / Frame Generation SDKs
-NVIDIA and AMD libraries are not bundled in this repository. Download them directly from their official releases using the included scripts:
-- **NVIDIA DLSS / Streamline:** run `Get-NVIDIA-DLSS.cmd`
-- **AMD FidelityFX FSR 3:** run `Get-AMD-FSR.cmd`
+### 3. CLI Usage (`run-pmex.ps1`)
+```powershell
+.\run-pmex.ps1 -Dlss Quality -Res 1080to1440 -Rtgi High
+# Or specify game path explicitly:
+.\run-pmex.ps1 -GameDir "D:\Games\MyTitle" -SeriesS -Dlss Quality
+```
 
 ---
 
-## Running PMex
+## Troubleshooting
 
-Place your legally obtained title files in `..\game\` relative to the `PMex` directory (or configure paths in `victory.toml` based on `victory.example.toml`).
-
-- **GUI Launcher:** Run `bin\PMexLauncher.exe` to pick console profile, resolution, DLSS, Frame Generation, RTGI, and save profile, then click **OYUNU BAŞLAT**.
-- **PowerShell CLI:**
-  ```powershell
-  .\run-pmex.ps1 -Dlss Quality -Res 1440 -Rtgi High
-  # Series S profile (low VRAM):
-  .\run-pmex.ps1 -SeriesS -Dlss Quality
-  # Without Frame Generation:
-  .\run-pmex.ps1 -NoFrameGen
-  ```
-- **In-Game Settings:** Press **`F1`** during gameplay to open the PMex settings overlay.
-- **Logs & Cache:** Runtime logs, shader caches, and settings are isolated under `%LOCALAPPDATA%\PMex\`.
+- **`game_scarlett_master.exe` not found:** Click **`Browse...`** in `PMexLauncher.exe` and point directly to `game_scarlett_master.exe` (saved in `%LOCALAPPDATA%\PMex\launcher-ui.ini`).
+- **DLSS / Frame Generation unavailable:** Click **`Get DLSS`** / **`Get FSR 3`** in the launcher (or run `Get-NVIDIA-DLSS.cmd` / `Get-AMD-FSR.cmd`), and make sure **Display Mode** is set to **Fullscreen**.
+- **Low VRAM / crashes on 8 GB GPUs:** Switch **Resolution & Console Profile** to **Series S (1080p)** on the General tab and leave **Texture Streaming** on **On-Demand**.
+- **Logs & Settings Location:** Runtime logs, shader caches, and `%LOCALAPPDATA%\PMex\victory-settings.txt` live under `%LOCALAPPDATA%\PMex\`.
 
 ---
 

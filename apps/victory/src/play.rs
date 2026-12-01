@@ -86,7 +86,10 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
     ("VICTORY_TEXTURE_CATCHUP", "0"),
     ("VICTORY_TEXTURE_STAGE_MS", "16"),
-    ("VICTORY_LEVELS_ON_DEMAND", "0"),
+    ("VICTORY_LEVELS_ON_DEMAND", "1"),
+    ("VICTORY_SPARES_BY_HEADROOM", "1"),
+    ("VICTORY_SLOT_EVICT", "1"),
+    ("VICTORY_BUDGET_PACK", "1"),
     ("VICTORY_PRELUDE_UPLOADS", "1"),
     ("VICTORY_SHOW_NEW_LATER", "1"),
     ("VICTORY_POOL_SMALL", "0"),
@@ -111,11 +114,11 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_PIPELINE_BOOK", "1"),
     // foxhound 0.2.0-pre.5 visual, texture, and lock-free fault upgrades (PMex default):
     // - THIN_BAKE=2: translates bake draws at the title's call so clothes/skin keep accurate colors
-    // - TEXTURES_IN_PC=1 + no SLOT_EVICT: keeps 100% sharp mipmaps without dropping or blurring textures
+    // - TEXTURES_IN_PC=0: avoids spilling textures into PC system RAM / pagefile
     // - FIRST_HOLD=1: holds last complete frame while first-seen scene pipelines compile
     // - FAULT_UNLOCKED=1: lock-free write faults (cuts fault wait 36 -> 10 ms/frame)
     ("VICTORY_THIN_BAKE", "2"),
-    ("VICTORY_TEXTURES_IN_PC", "1"),
+    ("VICTORY_TEXTURES_IN_PC", "0"),
     ("VICTORY_FIRST_HOLD", "1"),
     ("VICTORY_FAULT_UNLOCKED", "1"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
@@ -123,6 +126,15 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_WIDE_THREADS", "6"),
     ("VICTORY_UNDER_THREADS", "8"),
     ("VICTORY_LAND_THREADS", "6"),
+    // Round 17A (Whiplash-NVIDIA transfers): pooled UAV/BAR heaps, async PSO save,
+    // transient OOM texture retry, sweep wrap-around, and exact cut/alias tracking
+    ("VICTORY_CARD_UAV_POOL", "1"),
+    ("VICTORY_BAR_HEAP_POOL", "1"),
+    ("VICTORY_ASYNC_PSO_SAVE", "1"),
+    ("VICTORY_TEXTURE_RETRY", "1"),
+    ("VICTORY_SWEEP_WRAP", "1"),
+    ("VICTORY_CUT_TABLES", "1"),
+    ("VICTORY_LIST_ALIAS_EXACT", "1"),
 ];
 
 /// Path settings a start keeps from its surroundings; every other
@@ -138,6 +150,7 @@ const SETTINGS: &[(&str, &str)] = &[
 const KEPT: &[&str] = &[
     "VICTORY_HOME",
     "VICTORY_ADAPTER",
+    "VICTORY_HEAP",
     "VICTORY_CONFIG",
     "VICTORY_GAME_DIR",
     "VICTORY_CACHE_DIR",

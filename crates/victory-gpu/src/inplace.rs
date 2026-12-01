@@ -457,6 +457,66 @@ pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(
     runs
 }
 
+/// Whether any 64 KiB page of `[start, end)` is also shown at another title
+/// virtual address, regardless of how many views map that page (no
+/// [`crate::watch::MANY_VIEWS`] upper cutoff). Adapted from Whiplash-NVIDIA (GPL-3.0-or-later).
+pub(crate) fn has_aliases(start: usize, end: usize) -> bool {
+    let v = views();
+    if start >= end || v.pages_twice == 0 {
+        return false;
+    }
+    let first = v
+        .views
+        .range(..=start)
+        .next_back()
+        .filter(|(base, view)| *base + view.0 > start)
+        .map(|(base, _)| *base);
+    for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
+        let from = start.max(base) & !(K64 - 1);
+        for page in (from..end.min(base + bytes)).step_by(K64) {
+            if v.pages
+                .get(&(section, offset + (page - base) as u64))
+                .is_some_and(|shown| shown.len() >= 2)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// All title views showing any of physical bytes `[offset, offset + len)` of
+/// `section`, as `(address, bytes)` ranges in address order, with NO
+/// [`crate::watch::MANY_VIEWS`] upper cutoff. Adapted from Whiplash-NVIDIA (GPL-3.0-or-later).
+pub(crate) fn all_views_of_section(section: usize, offset: u64, len: usize) -> Vec<(usize, usize)> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let v = views();
+    let end = offset.saturating_add(len as u64);
+    let mut pages: Vec<usize> = Vec::new();
+    let mut at = offset - offset % K64 as u64;
+    while at < end {
+        if let Some(shown) = v.pages.get(&(section, at)) {
+            pages.extend(shown.iter().copied());
+        }
+        match at.checked_add(K64 as u64) {
+            Some(next) => at = next,
+            None => break,
+        }
+    }
+    pages.sort_unstable();
+    pages.dedup();
+    let mut runs: Vec<(usize, usize)> = Vec::with_capacity(pages.len());
+    for page in pages {
+        match runs.last_mut() {
+            Some((first, bytes)) if *first + *bytes == page => *bytes += K64,
+            _ => runs.push((page, K64)),
+        }
+    }
+    runs
+}
+
 /// How many bytes of `[at, at + len)` views of physical pages show; `None`
 /// if no view touches it (nothing is mapped there, or memory of another
 /// kind). The runtime's own record of what it mapped: no question to the

@@ -49,10 +49,13 @@
 //! every other texture is made as before. Off unless
 //! `VICTORY_LEVELS_ON_DEMAND=1`.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 use crate::host::host;
 
@@ -63,13 +66,18 @@ const TILE: u64 = 64 << 10;
 /// 4096x4096 one of one byte a texel: 256 tiles.
 const HEAP_TILES: u32 = 1024;
 
-/// Since the start, or now: such textures alive; the bytes all their
-/// levels would take; the bytes of the tiles given to them; the bytes of
-/// the pool's heaps; such textures made in all; levels given; calls of
-/// `UpdateTileMappings`; their microseconds; heaps given back to the card;
-/// uploads that left a held level without tiles (the card had no room, or
-/// no heap could be had); uploads recorded again for such a level.
-pub(crate) static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+/// Minimum quarantine rest (ms) before demoted sparse tiles return to `POOL`
+/// (always paired with the GPU submission quarantine fence).
+const DEMOTE_REST_MS: u64 = 500;
+
+/// Since the start, or now:
+/// 0: such textures alive; 1: bytes all their levels would take; 2: bytes of tiles given now;
+/// 3: bytes of the pool's heaps; 4: such textures made in all; 5: levels given;
+/// 6: calls of `UpdateTileMappings`; 7: their microseconds; 8: heaps given back to the card;
+/// 9: uploads that left a held level without tiles; 10: uploads recorded again for such a level;
+/// 11: mip levels actively demoted via `D3D12_TILE_RANGE_FLAG_NULL`;
+/// 12: bytes reclaimed by active sparse mip-demotion.
+pub(crate) static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
 /// Whether textures are made this way: the switch
 /// (`VICTORY_LEVELS_ON_DEMAND=1`; off by default), and a card that reads
@@ -105,19 +113,48 @@ pub(crate) fn wanted() -> bool {
     })
 }
 
-fn parse_floor(value: Option<&str>) -> u64 {
+fn parse_floor_for(value: Option<&str>, capped: bool) -> u64 {
+    let default_bytes = if capped { 256 << 10 } else { 1 << 20 };
     value
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(1 << 20, |kb| kb.max(64).saturating_mul(1024))
+        .map_or(default_bytes, |kb| kb.max(64).saturating_mul(1024))
 }
 
-/// The bytes from which a texture is made this way: a megabyte, or
-/// `VICTORY_LEVELS_MIN_KB`. (The accounting of run 189: the levels not
-/// held are 1.9 MB a copy on some 1,600 copies; a 512x512 texture has six
-/// tiles at most, and most of the calls for nothing.)
+#[cfg(test)]
+fn parse_floor(value: Option<&str>) -> u64 {
+    parse_floor_for(value, false)
+}
+
+fn levels_on_demand_env() -> bool {
+    std::env::var_os("VICTORY_LEVELS_ON_DEMAND").is_some_and(|v| v == "1")
+}
+
+/// The bytes from which a texture is made this way: 256 KiB when
+/// `VICTORY_LEVELS_ON_DEMAND=1` or `VICTORY_VRAM_BUDGET_MB` is active (so
+/// `512x512` textures use sparse tile heaps instead of bloating `tex-pool`),
+/// 1 MiB otherwise, or `VICTORY_LEVELS_MIN_KB`.
 pub(crate) fn floor() -> u64 {
     static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *BYTES.get_or_init(|| parse_floor(std::env::var("VICTORY_LEVELS_MIN_KB").ok().as_deref()))
+    *BYTES.get_or_init(|| {
+        parse_floor_for(
+            std::env::var("VICTORY_LEVELS_MIN_KB").ok().as_deref(),
+            crate::host::vram_budget_cap().is_some() || levels_on_demand_env(),
+        )
+    })
+}
+
+/// Whether all readable 2D multi-mip placed textures `>= floor()` are routed
+/// onto `CreateReservedResource` (eliminating `tex-pool` 64 MiB slab external
+/// fragmentation and enabling active top-mip `NULL` unmapping).
+/// Defaults ON whenever `VICTORY_LEVELS_ON_DEMAND=1` or `VICTORY_VRAM_BUDGET_MB`
+/// is active (`VICTORY_SPARSE_ALL_2D=0` disables).
+pub(crate) fn sparse_all_2d() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_SPARSE_ALL_2D").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => crate::host::vram_budget_cap().is_some() || levels_on_demand_env(),
+    })
 }
 
 /// The bytes of the tiles given to textures now: the card's memory they
@@ -126,11 +163,39 @@ pub(crate) fn given_total() -> u64 {
     STATS[2].load(Ordering::Relaxed)
 }
 
+/// Already-allocated free tile bytes inside existing 64 MiB tile heaps
+/// (assigning them to new mip levels allocates zero new DXGI VRAM).
+pub(crate) fn free_bytes() -> u64 {
+    STATS[3].load(Ordering::Relaxed).saturating_sub(STATS[2].load(Ordering::Relaxed))
+}
+
+/// Tile heap segregation class so active mip-demotion (`Orange`: `mip 0`,
+/// `Red`: `mip 0..2`) empties entire `64 MiB` heaps cleanly back to DXGI
+/// instead of stranding free holes beside pinned tail mips.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeapClass {
+    Mip0,
+    Mip1,
+    Tail,
+}
+
+impl HeapClass {
+    #[inline]
+    fn for_level(level: Option<usize>) -> Self {
+        match level {
+            Some(0) => Self::Mip0,
+            Some(1) => Self::Mip1,
+            _ => Self::Tail,
+        }
+    }
+}
+
 /// One heap of the pool and its free runs of tiles (first tile, tiles), in
 /// order, no two touching.
 struct Heap {
     heap: ID3D12Heap,
     free: Vec<(u32, u32)>,
+    class: HeapClass,
 }
 
 // SAFETY: a heap of the device, named only in queue and device calls, which
@@ -147,52 +212,164 @@ impl Heap {
 /// the card (a texture names its heaps by place).
 static POOL: Mutex<Vec<Option<Heap>>> = Mutex::new(Vec::new());
 
-/// `count` tiles of one heap, in as many runs as it takes, the lowest free
-/// tiles first (single free tiles are used up before a long run is cut):
+/// Tile runs unmapped from live reserved textures via `D3D12_TILE_RANGE_FLAG_NULL`
+/// that must rest past in-flight GPU submissions before returning to `POOL`:
+/// `(ready_ms, quarantine_until, heap_index, runs)`.
+static RESTING: Mutex<VecDeque<(u64, u64, usize, Vec<(u32, u32)>)>> = Mutex::new(VecDeque::new());
+
+/// Returns fence-completed demoted tile runs to `POOL` and releases any
+/// completely empty 64 MiB tile heaps back to DXGI. Returns heap bytes freed.
+pub(crate) fn reclaim() -> u64 {
+    reclaim_inner(crate::host::now_ms(), false, false)
+}
+
+/// Reclaims completed tile runs and drops ALL 100%-empty `64 MiB` tile heaps
+/// (including the last spare heap) under `Orange`/`Red` VRAM tiers.
+pub(crate) fn reclaim_aggressive() -> u64 {
+    reclaim_inner(crate::host::now_ms(), false, true)
+}
+
+#[cfg(test)]
+pub(crate) fn reclaim_now_for_test() -> u64 {
+    reclaim_inner(u64::MAX, true, true)
+}
+
+fn reclaim_inner(now_ms: u64, force_ready: bool, drop_last_empty: bool) -> u64 {
+    let mut ready = Vec::new();
+    {
+        let mut q = RESTING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = VecDeque::with_capacity(q.len());
+        while let Some(item @ (at_ms, until, index, _)) = q.pop_front() {
+            if force_ready || (at_ms <= now_ms && crate::host::quarantine_ready(until)) {
+                ready.push((index, item.3));
+            } else {
+                kept.push_back(item);
+            }
+        }
+        *q = kept;
+    }
+    if ready.is_empty() && !drop_last_empty {
+        return 0;
+    }
+    let mut dropped = Vec::new();
+    let mut freed = 0u64;
+    {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        for (index, runs) in ready {
+            if let Some(Some(h)) = pool.get_mut(index) {
+                h.free.extend_from_slice(&runs);
+                h.free.sort_unstable();
+                let mut joined: Vec<(u32, u32)> = Vec::with_capacity(h.free.len());
+                for &(from, tiles) in &h.free {
+                    match joined.last_mut() {
+                        Some(last) if last.0 + last.1 == from => last.1 += tiles,
+                        _ => joined.push((from, tiles)),
+                    }
+                }
+                h.free = joined;
+            }
+        }
+        for index in 0..pool.len() {
+            let Some(h) = pool[index].as_ref() else {
+                continue;
+            };
+            if h.free_tiles() != HEAP_TILES {
+                continue;
+            }
+            let class = h.class;
+            let same_class = pool.iter().flatten().filter(|x| x.class == class).count();
+            if (drop_last_empty || same_class > 1)
+                && let Some(gone) = pool[index].take()
+            {
+                dropped.push(gone);
+                let bytes = u64::from(HEAP_TILES) * TILE;
+                freed += bytes;
+                STATS[3].fetch_sub(bytes, Ordering::Relaxed);
+                STATS[8].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    drop(dropped);
+    freed
+}
+
+fn queue_resting(runs_by_heap: std::collections::BTreeMap<usize, Vec<(u32, u32)>>) {
+    if runs_by_heap.is_empty() {
+        return;
+    }
+    let ready_ms = crate::host::now_ms().saturating_add(DEMOTE_REST_MS);
+    let until = crate::host::quarantine_until();
+    let mut q = RESTING.lock().unwrap_or_else(|e| e.into_inner());
+    for (index, runs) in runs_by_heap {
+        q.push_back((ready_ms, until, index, runs));
+    }
+}
+
+/// `count` tiles of one heap in `class`, in as many runs as it takes, the lowest
+/// free tiles first (single free tiles are used up before a long run is cut):
 /// the heap, its place in the pool and the runs (first tile, tiles). A new
-/// heap is made when no heap has that many free.
-fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u32, u32)>)> {
+/// heap is made when no heap of `class` has that many free.
+fn take(device: &ID3D12Device, count: u32, class: HeapClass) -> Option<(ID3D12Heap, usize, Vec<(u32, u32)>)> {
     if count == 0 || count > HEAP_TILES {
         return None;
     }
+    let _ = reclaim();
+    {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = pool
+            .iter()
+            .position(|h| h.as_ref().is_some_and(|h| h.class == class && h.free_tiles() >= count))
+        {
+            let h = pool[index].as_mut()?;
+            let runs = cut_runs(h, count)?;
+            return Some((h.heap.clone(), index, runs));
+        }
+    }
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: u64::from(HEAP_TILES) * TILE,
+        Properties: D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+    };
+    let mut made: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation; the out pointer is ours.
+    if let Err(e) = unsafe { device.CreateHeap::<ID3D12Heap>(&raw const desc, &raw mut made) } {
+        crate::residency::allocation_error(&e);
+        tracing::warn!(error = %e, "no heap for texture levels given on demand: those levels stay empty");
+        return None;
+    }
+    let heap = made?;
+    if let Err(e) = crate::host::resident(device, &heap).and_then(|()| crate::host::mapped(device)) {
+        crate::residency::allocation_error(&e);
+        tracing::warn!(error = %e, "a tile heap for texture levels on demand is not resident");
+        return None;
+    }
+    let fresh = Heap {
+        heap,
+        free: vec![(0, HEAP_TILES)],
+        class,
+    };
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let found = pool.iter().position(|h| h.as_ref().is_some_and(|h| h.free_tiles() >= count));
-    let index = match found {
-        Some(index) => index,
+    STATS[3].fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
+    let index = match pool.iter().position(Option::is_none) {
+        Some(index) => {
+            pool[index] = Some(fresh);
+            index
+        }
         None => {
-            let desc = D3D12_HEAP_DESC {
-                SizeInBytes: u64::from(HEAP_TILES) * TILE,
-                Properties: D3D12_HEAP_PROPERTIES {
-                    Type: D3D12_HEAP_TYPE_DEFAULT,
-                    ..Default::default()
-                },
-                Alignment: 0,
-                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
-            };
-            let mut made: Option<ID3D12Heap> = None;
-            // SAFETY: plain creation; the out pointer is ours.
-            if let Err(e) = unsafe { device.CreateHeap::<ID3D12Heap>(&raw const desc, &raw mut made) } {
-                tracing::warn!(error = %e, "no heap for texture levels given on demand: those levels stay empty");
-                return None;
-            }
-            let fresh = Heap {
-                heap: made?,
-                free: vec![(0, HEAP_TILES)],
-            };
-            STATS[3].fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
-            match pool.iter().position(Option::is_none) {
-                Some(index) => {
-                    pool[index] = Some(fresh);
-                    index
-                }
-                None => {
-                    pool.push(Some(fresh));
-                    pool.len() - 1
-                }
-            }
+            pool.push(Some(fresh));
+            pool.len() - 1
         }
     };
     let h = pool[index].as_mut()?;
+    let runs = cut_runs(h, count)?;
+    Some((h.heap.clone(), index, runs))
+}
+
+fn cut_runs(h: &mut Heap, count: u32) -> Option<Vec<(u32, u32)>> {
     let mut runs = Vec::new();
     let mut left = count;
     while left > 0 {
@@ -206,35 +383,40 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
         }
         left -= part;
     }
-    Some((h.heap.clone(), index, runs))
+    Some(runs)
 }
 
-/// Gives the runs `runs` of the pool's heap at `index` back; runs that
-/// touch become one. A heap with every tile free goes back to the card,
-/// unless it is the pool's only one. (Called when the texture that held
-/// the tiles is dropped: nothing on the card reads through its mappings
-/// any more, as for any host texture that is dropped.)
-fn give_back(index: usize, runs: &[(u32, u32)]) {
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(Some(h)) = pool.get_mut(index) else {
-        return;
-    };
-    h.free.extend_from_slice(runs);
-    h.free.sort_unstable();
-    let mut joined: Vec<(u32, u32)> = Vec::with_capacity(h.free.len());
-    for &(from, tiles) in &h.free {
-        match joined.last_mut() {
-            Some(last) if last.0 + last.1 == from => last.1 += tiles,
-            _ => joined.push((from, tiles)),
+#[cfg(test)]
+fn give_back(index: usize, runs: &[(u32, u32)], drop_last_empty: bool) -> u64 {
+    let (dropped, freed) = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(Some(h)) = pool.get_mut(index) else {
+            return 0;
+        };
+        h.free.extend_from_slice(runs);
+        h.free.sort_unstable();
+        let mut joined: Vec<(u32, u32)> = Vec::with_capacity(h.free.len());
+        for &(from, tiles) in &h.free {
+            match joined.last_mut() {
+                Some(last) if last.0 + last.1 == from => last.1 += tiles,
+                _ => joined.push((from, tiles)),
+            }
         }
-    }
-    h.free = joined;
-    let all_free = h.free_tiles() == HEAP_TILES;
-    if all_free && pool.iter().flatten().count() > 1 {
-        pool[index] = None;
-        STATS[3].fetch_sub(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
-        STATS[8].fetch_add(1, Ordering::Relaxed);
-    }
+        h.free = joined;
+        let all_free = h.free_tiles() == HEAP_TILES;
+        let class = h.class;
+        let same_class_count = pool.iter().flatten().filter(|h| h.class == class).count();
+        if all_free && (drop_last_empty || same_class_count > 1) {
+            let bytes = u64::from(HEAP_TILES) * TILE;
+            STATS[3].fetch_sub(bytes, Ordering::Relaxed);
+            STATS[8].fetch_add(1, Ordering::Relaxed);
+            (pool[index].take(), bytes)
+        } else {
+            (None, 0)
+        }
+    };
+    drop(dropped);
+    freed
 }
 
 /// What is given so far to one texture.
@@ -243,12 +425,126 @@ struct Given {
     levels: Vec<bool>,
     /// Whether the small levels the card packs together have theirs.
     packed: bool,
-    /// The runs taken: the heap's place, first tile, tiles.
-    runs: Vec<(usize, u32, u32)>,
+    /// Per standard mip level: runs taken `(heap_index, first_tile, tile_count)`
+    /// so individual top mips can be unmapped via `D3D12_TILE_RANGE_FLAG_NULL`.
+    level_runs: Vec<Vec<(usize, u32, u32)>>,
+    /// Runs taken for the packed tail mips (always kept resident while alive).
+    packed_runs: Vec<(usize, u32, u32)>,
+}
+
+/// Ref-counted owner of a reserved texture's mapped tiles, also attached to the
+/// `ID3D12Resource` via COM `SetPrivateDataInterface` so tiles are NEVER returned
+/// to `RESTING`/`POOL` while any descriptor slot or command list holds a COM ref.
+struct TiledGuard {
+    given: Mutex<Given>,
+    full: u64,
+}
+
+impl Drop for TiledGuard {
+    fn drop(&mut self) {
+        let given = self.given.get_mut().unwrap_or_else(|e| e.into_inner());
+        let mut bytes = 0;
+        let mut by_heap: std::collections::BTreeMap<usize, Vec<(u32, u32)>> = std::collections::BTreeMap::new();
+        for &(index, start, tiles) in given
+            .level_runs
+            .iter()
+            .flat_map(|v| v.iter())
+            .chain(given.packed_runs.iter())
+        {
+            by_heap.entry(index).or_default().push((start, tiles));
+            bytes += u64::from(tiles) * TILE;
+        }
+        queue_resting(by_heap);
+        STATS[0].fetch_sub(1, Ordering::Relaxed);
+        STATS[1].fetch_sub(self.full, Ordering::Relaxed);
+        STATS[2].fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
+
+#[repr(C)]
+struct TileKeepAlive {
+    methods: &'static [*const (); 3],
+    references: AtomicU32,
+    guard: Arc<TiledGuard>,
+}
+
+struct KeepAliveVtable([*const (); 3]);
+// SAFETY: static function pointers only.
+unsafe impl Sync for KeepAliveVtable {}
+
+static KEEP_ALIVE_VTABLE: KeepAliveVtable = KeepAliveVtable([
+    keep_query as *const (),
+    keep_add_ref as *const (),
+    keep_release as *const (),
+]);
+
+const TILED_KEEP_ALIVE_KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be719);
+
+unsafe extern "system" fn keep_query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    const E_NOINTERFACE: HRESULT = HRESULT(0x8000_4002_u32 as i32);
+    // SAFETY: COM query arguments.
+    unsafe {
+        if out.is_null() {
+            return HRESULT(0x8000_4003_u32 as i32);
+        }
+        if iid.as_ref().is_some_and(|iid| *iid == IUnknown::IID) {
+            keep_add_ref(this);
+            *out = this;
+            return HRESULT(0);
+        }
+        *out = std::ptr::null_mut();
+    }
+    E_NOINTERFACE
+}
+
+unsafe extern "system" fn keep_add_ref(this: *mut c_void) -> u32 {
+    // SAFETY: live `TileKeepAlive` instance.
+    unsafe { (*this.cast::<TileKeepAlive>()).references.fetch_add(1, Ordering::Relaxed) + 1 }
+}
+
+unsafe extern "system" fn keep_release(this: *mut c_void) -> u32 {
+    // SAFETY: live `TileKeepAlive` instance; freed when refcount reaches 0.
+    unsafe {
+        let left = (*this.cast::<TileKeepAlive>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
+        if left == 0 {
+            drop(Box::from_raw(this.cast::<TileKeepAlive>()));
+        }
+        left
+    }
+}
+
+fn attach_keep_alive(texture: &ID3D12Resource, guard: Arc<TiledGuard>) {
+    let made = Box::into_raw(Box::new(TileKeepAlive {
+        methods: &KEEP_ALIVE_VTABLE.0,
+        references: AtomicU32::new(1),
+        guard,
+    }));
+    // SAFETY: valid COM object with refcount 1; `SetPrivateDataInterface` AddRefs it.
+    unsafe {
+        let object = IUnknown::from_raw(made.cast());
+        if texture.SetPrivateDataInterface(&TILED_KEEP_ALIVE_KEY, &object).is_err() {
+            std::mem::forget(object);
+        }
+    }
+}
+
+/// Outcome of two-phase safe mip demotion ([`Tiled::step_demote`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DemoteStep {
+    WaitOrSkip,
+    Hidden,
+    Unmapped { changed: bool, freed: u64 },
+}
+
+/// Two-phase zero-flash demotion state for bindless-referenced sparse textures.
+#[derive(Clone, Copy, Debug)]
+enum PendingDemote {
+    WaitingSrv { target_first: u32, since_gen: u64 },
+    WaitingFence { target_first: u32, until: u64 },
 }
 
 /// A host texture made without memory, and the tiles its levels have been
-/// given.
+/// given. Adapted from Whiplash-NVIDIA (GPL-3.0-or-later).
 pub(crate) struct Tiled {
     /// Tiles of each level that has tiles of its own (level 0 first).
     standard: Vec<u32>,
@@ -257,9 +553,9 @@ pub(crate) struct Tiled {
     packed: u32,
     /// Levels in all.
     levels: u32,
-    /// The bytes all its tiles would take.
-    pub(crate) full: u64,
-    given: Mutex<Given>,
+    guard: Arc<TiledGuard>,
+    pending_demote: Mutex<Option<PendingDemote>>,
+    demote_pending: AtomicBool,
     /// The first level a view of the texture may show: the first one that
     /// is held or was written by the card and has tiles (`u32::MAX`: none
     /// yet).
@@ -323,16 +619,24 @@ impl Tiled {
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(full, Ordering::Relaxed);
         STATS[4].fetch_add(1, Ordering::Relaxed);
-        Some(Tiled {
+        let standard_count = standard.len();
+        let guard = Arc::new(TiledGuard {
             given: Mutex::new(Given {
-                levels: vec![false; standard.len()],
+                levels: vec![false; standard_count],
                 packed: false,
-                runs: Vec::new(),
+                level_runs: vec![Vec::new(); standard_count],
+                packed_runs: Vec::new(),
             }),
+            full,
+        });
+        attach_keep_alive(texture, guard.clone());
+        Some(Tiled {
             standard,
             packed: packed_tiles,
             levels,
-            full,
+            guard,
+            pending_demote: Mutex::new(None),
+            demote_pending: AtomicBool::new(false),
             shown: AtomicU32::new(u32::MAX),
             held: AtomicU32::new(0),
             card: AtomicU32::new(0),
@@ -372,7 +676,7 @@ impl Tiled {
         room: bool,
     ) -> (bool, bool) {
         let held = held & self.every_level();
-        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        let mut given = self.guard.given.lock().unwrap_or_else(|e| e.into_inner());
         self.held.store(held, Ordering::Relaxed);
         let card = self.card.load(Ordering::Relaxed);
         let named = held | card;
@@ -406,7 +710,7 @@ impl Tiled {
         levels: u32,
     ) -> bool {
         let levels = levels & self.every_level();
-        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        let mut given = self.guard.given.lock().unwrap_or_else(|e| e.into_inner());
         let prev = self.card.load(Ordering::Relaxed);
         let changed = self.give_locked(
             &mut given,
@@ -466,7 +770,7 @@ impl Tiled {
 
     /// Of `levels` (a bit a level), the ones that have no tiles now.
     pub(crate) fn without(&self, levels: u32) -> u32 {
-        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        let given = self.guard.given.lock().unwrap_or_else(|e| e.into_inner());
         self.without_locked(&given, levels)
     }
 
@@ -503,7 +807,7 @@ impl Tiled {
         named: u32,
         may: u32,
     ) -> bool {
-        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        let mut given = self.guard.given.lock().unwrap_or_else(|e| e.into_inner());
         self.give_locked(&mut given, queue, device, texture, named, may)
     }
 
@@ -530,7 +834,7 @@ impl Tiled {
             wanted.push((first_packed, self.packed, None));
         }
         for (subresource, tiles, level) in wanted {
-            let Some((heap, index, runs)) = take(device, tiles) else {
+            let Some((heap, index, runs)) = take(device, tiles, HeapClass::for_level(level)) else {
                 continue;
             };
             let at = D3D12_TILED_RESOURCE_COORDINATE {
@@ -571,11 +875,18 @@ impl Tiled {
             STATS[7].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
             crate::host::tiles_mapped_on(queue);
             match level {
-                Some(level) => given.levels[level] = true,
-                None => given.packed = true,
-            }
-            for &(start, count) in &runs {
-                given.runs.push((index, start, count));
+                Some(level) => {
+                    given.levels[level] = true;
+                    for &(start, count) in &runs {
+                        given.level_runs[level].push((index, start, count));
+                    }
+                }
+                None => {
+                    given.packed = true;
+                    for &(start, count) in &runs {
+                        given.packed_runs.push((index, start, count));
+                    }
+                }
             }
             STATS[2].fetch_add(u64::from(tiles) * TILE, Ordering::Relaxed);
             STATS[5].fetch_add(1, Ordering::Relaxed);
@@ -587,8 +898,240 @@ impl Tiled {
                 given.packed
             }
         };
+        if self.demote_pending.load(Ordering::Acquire) {
+            *self.pending_demote.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.demote_pending.store(false, Ordering::Release);
+        }
         let shown = (0..self.levels).find(|&level| has(level) && with_tiles(level)).unwrap_or(u32::MAX);
         self.shown.swap(shown, Ordering::Relaxed) != shown
+    }
+
+    /// Fast lock-free check: whether this tiled texture has at least one standard
+    /// top mip `< target_first` mapped (or a pending two-phase demotion awaiting
+    /// completion) and can reclaim VRAM via `NULL` tiles.
+    pub(crate) fn can_demote_to(&self, target_first: u32) -> bool {
+        if self.demote_pending.load(Ordering::Acquire) {
+            return true;
+        }
+        let shown = self.shown.load(Ordering::Relaxed);
+        shown < target_first && (shown as usize) < self.standard.len()
+    }
+
+    /// Approximate tile bytes reclaimable by demoting standard mips `0..target_first`.
+    pub(crate) fn estimated_demote_bytes(&self, target_first: u32) -> u64 {
+        let stop = (target_first as usize).min(self.standard.len());
+        self.standard[..stop].iter().map(|&t| u64::from(t) * TILE).sum()
+    }
+
+    /// Two-phase zero-flash sparse mip demotion (always two-phase — never
+    /// bypasses SRV rewrite + fence quarantine, eliminating the TOCTOU race
+    /// where a draw binds a texture after an unlocked refcount check).
+    pub(crate) fn step_demote(
+        &self,
+        texture: &ID3D12Resource,
+        target_first: u32,
+        reshow_gen: u64,
+        reshow_until: u64,
+    ) -> DemoteStep {
+        match host() {
+            Some(host) => self.step_demote_on(host.queue(), texture, target_first, reshow_gen, reshow_until),
+            None => DemoteStep::WaitOrSkip,
+        }
+    }
+
+    pub(crate) fn step_demote_on(
+        &self,
+        queue: &ID3D12CommandQueue,
+        texture: &ID3D12Resource,
+        target_first: u32,
+        reshow_gen: u64,
+        reshow_until: u64,
+    ) -> DemoteStep {
+        let first_packed = self.standard.len() as u32;
+        let stop = target_first.min(first_packed);
+        if stop == 0 {
+            return DemoteStep::WaitOrSkip;
+        }
+        let mut given = self.guard.given.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.pending_demote.lock().unwrap_or_else(|e| e.into_inner());
+        match *pending {
+            None => {
+                let card = self.card.load(Ordering::Relaxed);
+                let held = self.held.load(Ordering::Relaxed);
+                let named = held | card;
+                let has_demotable = (0..stop).any(|lvl| {
+                    given.levels[lvl as usize] && (lvl >= 32 || card & (1 << lvl) == 0)
+                });
+                if !has_demotable {
+                    return DemoteStep::WaitOrSkip;
+                }
+                let with_tiles = |lvl: u32| {
+                    if lvl < first_packed {
+                        given.levels[lvl as usize]
+                    } else {
+                        given.packed
+                    }
+                };
+                let Some(new_shown) = (stop..self.levels)
+                    .find(|&lvl| lvl < 32 && named & (1 << lvl) != 0 && with_tiles(lvl))
+                else {
+                    return DemoteStep::WaitOrSkip;
+                };
+                self.shown.store(new_shown, Ordering::Release);
+                *pending = Some(PendingDemote::WaitingSrv {
+                    target_first: stop,
+                    since_gen: reshow_gen,
+                });
+                self.demote_pending.store(true, Ordering::Release);
+                DemoteStep::Hidden
+            }
+            Some(PendingDemote::WaitingSrv {
+                target_first: old_target,
+                since_gen,
+            }) => {
+                if reshow_gen <= since_gen {
+                    return DemoteStep::WaitOrSkip;
+                }
+                if !crate::host::quarantine_ready(reshow_until) {
+                    *pending = Some(PendingDemote::WaitingFence {
+                        target_first: old_target,
+                        until: reshow_until,
+                    });
+                    return DemoteStep::WaitOrSkip;
+                }
+                *pending = None;
+                self.demote_pending.store(false, Ordering::Release);
+                drop(pending);
+                let (changed, freed) = self.demote_top_mips_locked(&mut given, queue, texture, old_target);
+                if freed > 0 {
+                    DemoteStep::Unmapped { changed, freed }
+                } else {
+                    DemoteStep::WaitOrSkip
+                }
+            }
+            Some(PendingDemote::WaitingFence {
+                target_first: old_target,
+                until,
+            }) => {
+                if !crate::host::quarantine_ready(until) {
+                    return DemoteStep::WaitOrSkip;
+                }
+                *pending = None;
+                self.demote_pending.store(false, Ordering::Release);
+                drop(pending);
+                let (changed, freed) = self.demote_top_mips_locked(&mut given, queue, texture, old_target);
+                if freed > 0 {
+                    DemoteStep::Unmapped { changed, freed }
+                } else {
+                    DemoteStep::WaitOrSkip
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn demote_top_mips_on(
+        &self,
+        queue: &ID3D12CommandQueue,
+        texture: &ID3D12Resource,
+        target_first: u32,
+    ) -> (bool, u64) {
+        let mut given = self.guard.given.lock().unwrap_or_else(|e| e.into_inner());
+        let first_packed = self.standard.len() as u32;
+        self.demote_top_mips_locked(&mut given, queue, texture, target_first.min(first_packed))
+    }
+
+    fn demote_top_mips_locked(
+        &self,
+        given: &mut Given,
+        queue: &ID3D12CommandQueue,
+        texture: &ID3D12Resource,
+        stop: u32,
+    ) -> (bool, u64) {
+        let first_packed = self.standard.len() as u32;
+        if stop == 0 {
+            return (false, 0);
+        }
+        let card = self.card.load(Ordering::Relaxed);
+        let held = self.held.load(Ordering::Relaxed);
+        let named = held | card;
+        let has_coarser = (stop..self.levels).any(|lvl| {
+            let backed = if lvl < first_packed {
+                given.levels[lvl as usize]
+            } else {
+                given.packed
+            };
+            backed && (lvl < 32 && named & (1 << lvl) != 0)
+        });
+        if !has_coarser {
+            return (false, 0);
+        }
+        let mut reclaimed_bytes = 0u64;
+        let mut demoted_levels = 0u64;
+        let mut by_heap: std::collections::BTreeMap<usize, Vec<(u32, u32)>> = std::collections::BTreeMap::new();
+        for level in 0..stop {
+            let idx = level as usize;
+            if !given.levels[idx] || (level < 32 && card & (1 << level) != 0) {
+                continue;
+            }
+            let tiles = self.standard[idx];
+            let at = D3D12_TILED_RESOURCE_COORDINATE {
+                X: 0,
+                Y: 0,
+                Z: 0,
+                Subresource: level,
+            };
+            let size = D3D12_TILE_REGION_SIZE {
+                NumTiles: tiles,
+                ..Default::default()
+            };
+            let flag = D3D12_TILE_RANGE_FLAG_NULL;
+            let began = std::time::Instant::now();
+            // SAFETY: live reserved texture on `queue`; unmapping `tiles` of
+            // standard subresource `level` to NULL with no heap argument.
+            unsafe {
+                queue.UpdateTileMappings(
+                    texture,
+                    1,
+                    Some(&raw const at),
+                    Some(&raw const size),
+                    None,
+                    1,
+                    Some(&raw const flag),
+                    None,
+                    Some(&raw const tiles),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+            crate::host::tiles_mapped_on(queue);
+            STATS[6].fetch_add(1, Ordering::Relaxed);
+            STATS[7].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            given.levels[idx] = false;
+            for (heap_idx, start, count) in given.level_runs[idx].drain(..) {
+                by_heap.entry(heap_idx).or_default().push((start, count));
+                reclaimed_bytes += u64::from(count) * TILE;
+            }
+            demoted_levels += 1;
+        }
+        if reclaimed_bytes == 0 {
+            return (false, 0);
+        }
+        queue_resting(by_heap);
+        STATS[2].fetch_sub(reclaimed_bytes, Ordering::Relaxed);
+        STATS[11].fetch_add(demoted_levels, Ordering::Relaxed);
+        STATS[12].fetch_add(reclaimed_bytes, Ordering::Relaxed);
+        let with_tiles = |level: u32| {
+            if level < first_packed {
+                given.levels[level as usize]
+            } else {
+                given.packed
+            }
+        };
+        let shown = (0..self.levels)
+            .find(|&level| level < 32 && named & (1 << level) != 0 && with_tiles(level))
+            .unwrap_or(u32::MAX);
+        let changed = self.shown.swap(shown, Ordering::Relaxed) != shown;
+        (changed, reclaimed_bytes)
     }
 
     /// The first level a view of the texture may show; `None` while no
@@ -602,7 +1145,7 @@ impl Tiled {
     /// Whether level `level` has tiles.
     #[cfg(test)]
     fn has_tiles(&self, level: u32) -> bool {
-        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        let given = self.guard.given.lock().unwrap_or_else(|e| e.into_inner());
         match given.levels.get(level as usize) {
             Some(&has) => has,
             None => level < self.levels && given.packed,
@@ -612,7 +1155,7 @@ impl Tiled {
     /// Whether every level has tiles.
     #[cfg(test)]
     fn whole(&self) -> bool {
-        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        let given = self.guard.given.lock().unwrap_or_else(|e| e.into_inner());
         given.levels.iter().all(|&has| has) && (self.packed == 0 || given.packed)
     }
 
@@ -623,26 +1166,14 @@ impl Tiled {
 
     /// The bytes of the tiles it has now.
     pub(crate) fn given_bytes(&self) -> u64 {
-        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        given.runs.iter().map(|run| u64::from(run.2) * TILE).sum()
-    }
-}
-
-impl Drop for Tiled {
-    fn drop(&mut self) {
-        let given = self.given.get_mut().unwrap_or_else(|e| e.into_inner());
-        let mut bytes = 0;
-        let mut by_heap: std::collections::BTreeMap<usize, Vec<(u32, u32)>> = std::collections::BTreeMap::new();
-        for &(index, start, tiles) in &given.runs {
-            by_heap.entry(index).or_default().push((start, tiles));
-            bytes += u64::from(tiles) * TILE;
-        }
-        for (index, runs) in by_heap {
-            give_back(index, &runs);
-        }
-        STATS[0].fetch_sub(1, Ordering::Relaxed);
-        STATS[1].fetch_sub(self.full, Ordering::Relaxed);
-        STATS[2].fetch_sub(bytes, Ordering::Relaxed);
+        let given = self.guard.given.lock().unwrap_or_else(|e| e.into_inner());
+        given
+            .level_runs
+            .iter()
+            .flat_map(|v| v.iter())
+            .chain(given.packed_runs.iter())
+            .map(|run| u64::from(run.2) * TILE)
+            .sum()
     }
 }
 
@@ -693,9 +1224,9 @@ pub(crate) fn status() {
     tracing::info!(
         "textures with levels on demand: {} alive ({} made so far), {} MB of the card given to {} levels in all, \
          {} MB of the card not allocated for levels the title does not hold ({} MB if every level had memory); \
-         the pool's heaps {} MB ({} given back to the card so far); since the line before: {} calls of \
-         UpdateTileMappings in {} microseconds; in all {} calls, {} microseconds; {} uploads left a held \
-         level without memory (no room on the card, or no heap), {} uploads were recorded again for one",
+         the pool's heaps {} MB ({} given back to the card so far); {} levels demoted ({} MB reclaimed via NULL tiles); \
+         since the line before: {} calls of UpdateTileMappings in {} microseconds; in all {} calls, {} microseconds; \
+         {} uploads left a held level without memory (no room on the card, or no heap), {} uploads were recorded again for one",
         s[0],
         s[4],
         s[2] >> 20,
@@ -704,6 +1235,8 @@ pub(crate) fn status() {
         s[1] >> 20,
         s[3] >> 20,
         s[8],
+        s[11],
+        s[12] >> 20,
         calls,
         micros,
         s[6],
@@ -1221,12 +1754,13 @@ void look() {
         let upload = rig.filled(&layout, |_| 0xa5);
         let read = rig.round_trip(&first, &layout, Some(&upload));
         assert!(all(&read[level as usize], 0xa5));
-        let runs = first_tiles.given.lock().unwrap().runs.clone();
+        let runs = first_tiles.guard.given.lock().unwrap().level_runs[level as usize].clone();
         drop(first_tiles);
         drop(first);
+        reclaim_inner(u64::MAX, true, false);
         let (second, second_tiles) = rig.reserved(&desc);
         rig.give(&second_tiles, &second, 1 << level);
-        let reused = second_tiles.given.lock().unwrap().runs == runs;
+        let reused = second_tiles.guard.given.lock().unwrap().level_runs[level as usize] == runs;
         let unwritten = rig.round_trip(&second, &layout, None);
         eprintln!(
             "a level given tiles and not written reads {:?} (its tiles are the first texture's: {reused})",
@@ -1244,22 +1778,22 @@ void look() {
         rig.step = "step 4, a level on several ranges of the heap";
         // Three single tiles; the first and the last go back, the middle
         // one stays taken.
-        let singles: Vec<_> = (0..3).map(|_| take(&rig.device, 1).expect("a tile")).collect();
-        give_back(singles[0].1, &singles[0].2);
-        give_back(singles[2].1, &singles[2].2);
+        let singles: Vec<_> = (0..3).map(|_| take(&rig.device, 1, HeapClass::Mip1).expect("a tile")).collect();
+        give_back(singles[0].1, &singles[0].2, false);
+        give_back(singles[2].1, &singles[2].2, false);
         let desc = Rig::desc(DXGI_FORMAT_BC7_UNORM, SIDE, LEVELS, true);
         let layout = rig.footprints(&desc);
         let (texture, tiled) = rig.reserved(&desc);
         // Level 1 of a 1024 texture: four tiles.
         assert!(tiled.standard.len() > 1 && tiled.standard[1] >= 2);
         rig.give(&tiled, &texture, 1 << 1);
-        let runs = tiled.given.lock().unwrap().runs.len();
+        let runs = tiled.guard.given.lock().unwrap().level_runs[1].len();
         eprintln!("level 1 ({} tiles) was mapped on {runs} ranges", tiled.standard[1]);
         assert!(runs >= 2, "the single free tiles were not used first");
         let upload = rig.filled(&layout, |_| 0x77);
         let read = rig.round_trip(&texture, &layout, Some(&upload));
         assert!(all(&read[1], 0x77), "level 1 reads {:?}", read[1]);
-        give_back(singles[1].1, &singles[1].2);
+        give_back(singles[1].1, &singles[1].2, false);
     }
 
     /// (v) Sample LOD 0 through the adjusted and original views. Level 0
@@ -1474,6 +2008,8 @@ void look() {
     #[test]
     fn floor_saturates_instead_of_wrapping() {
         assert_eq!(parse_floor(None), 1 << 20);
+        assert_eq!(parse_floor_for(None, true), 256 << 10);
+        assert_eq!(parse_floor_for(Some("512"), true), 512 << 10);
         assert_eq!(parse_floor(Some("0")), 64 << 10);
         assert_eq!(parse_floor(Some("2048")), 2048 << 10);
         assert_eq!(parse_floor(Some(&(1u64 << 54).to_string())), u64::MAX);
@@ -1559,12 +2095,17 @@ void look() {
             standard: vec![HEAP_TILES + 1, 1],
             packed: 0,
             levels: 2,
-            full: TILE,
-            given: Mutex::new(Given {
-                levels: vec![false, false],
-                packed: false,
-                runs: Vec::new(),
+            guard: Arc::new(TiledGuard {
+                given: Mutex::new(Given {
+                    levels: vec![false, false],
+                    packed: false,
+                    level_runs: vec![Vec::new(); 2],
+                    packed_runs: Vec::new(),
+                }),
+                full: TILE,
             }),
+            pending_demote: Mutex::new(None),
+            demote_pending: AtomicBool::new(false),
             shown: AtomicU32::new(u32::MAX),
             held: AtomicU32::new(0),
             card: AtomicU32::new(0),
@@ -1583,5 +2124,102 @@ void look() {
         assert!(!changed && waiting);
         assert!(!tiled.has_tiles(0));
         assert_eq!(tiled.given_bytes(), 0);
+    }
+
+    #[test]
+    fn demote_top_mips_unmaps_mip0_shifts_first_shown_and_reclaims_tiles() {
+        let Some(host) = host() else {
+            return;
+        };
+        let desc = Rig::desc(DXGI_FORMAT_R8G8B8A8_UNORM, 512, 10, false);
+        let mut tex: Option<ID3D12Resource> = None;
+        // SAFETY: reserved resource creation on the live host D3D12 device.
+        let made = unsafe {
+            host.device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut tex)
+        };
+        let Ok(()) = made else {
+            return;
+        };
+        let tex = tex.unwrap();
+        let Some(tiled) = Tiled::make(&host.device, &tex, 10) else {
+            return;
+        };
+        let all = tiled.every_level();
+        let (changed, missing) = tiled.uploaded_on(host.queue(), &host.device, &tex, all, true);
+        assert!(changed && !missing);
+        assert_eq!(tiled.first_shown(), Some(0));
+        assert!(tiled.has_tiles(0));
+        assert!(tiled.has_tiles(1));
+        let full_bytes = tiled.given_bytes();
+        assert!(full_bytes >= 16 * TILE);
+
+        assert!(tiled.can_demote_to(1));
+        let (demoted_changed, reclaimed) = tiled.demote_top_mips_on(host.queue(), &tex, 1);
+        assert!(demoted_changed);
+        assert_eq!(reclaimed, u64::from(tiled.standard[0]) * TILE);
+        assert!(!tiled.has_tiles(0));
+        assert!(tiled.has_tiles(1));
+        assert_eq!(tiled.first_shown(), Some(1));
+        assert_eq!(tiled.given_bytes(), full_bytes - reclaimed);
+
+        reclaim_inner(u64::MAX, true, false);
+
+        let (re_changed, re_missing) = tiled.uploaded_on(host.queue(), &host.device, &tex, all, true);
+        assert!(re_changed && !re_missing);
+        assert!(tiled.has_tiles(0));
+        assert_eq!(tiled.first_shown(), Some(0));
+        assert_eq!(tiled.given_bytes(), full_bytes);
+        drop(tiled);
+        drop(tex);
+        let _ = reclaim_now_for_test();
+    }
+
+    #[test]
+    fn step_demote_two_phase_waits_for_srv_rewrite_and_cancels_on_reupload() {
+        let Some(host) = host() else {
+            return;
+        };
+        let desc = Rig::desc(DXGI_FORMAT_R8G8B8A8_UNORM, 512, 10, true);
+        let mut tex: Option<ID3D12Resource> = None;
+        // SAFETY: reserved resource creation on live host device.
+        let Ok(()) = (unsafe {
+            host.device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut tex)
+        }) else {
+            return;
+        };
+        let tex = tex.unwrap();
+        let Some(tiled) = Tiled::make(&host.device, &tex, 10) else {
+            return;
+        };
+        let all = tiled.every_level();
+        let (changed, missing) = tiled.uploaded_on(host.queue(), &host.device, &tex, all, true);
+        assert!(changed && !missing);
+        assert_eq!(tiled.first_shown(), Some(0));
+
+        let step_a = tiled.step_demote_on(host.queue(), &tex, 1, 10, 0);
+        assert_eq!(step_a, DemoteStep::Hidden);
+        assert_eq!(tiled.first_shown(), Some(1));
+        assert!(tiled.has_tiles(0), "mip 0 tiles must stay mapped until SRV rewrite completes");
+        assert!(tiled.can_demote_to(1), "pending demotion must keep texture eligible for Phase B");
+
+        let wait = tiled.step_demote_on(host.queue(), &tex, 1, 10, 0);
+        assert_eq!(wait, DemoteStep::WaitOrSkip);
+        assert!(tiled.has_tiles(0));
+
+        let (re_changed, _) = tiled.uploaded_on(host.queue(), &host.device, &tex, all, true);
+        assert!(re_changed);
+        assert_eq!(tiled.first_shown(), Some(0));
+        assert!(tiled.has_tiles(0));
+
+        assert_eq!(tiled.step_demote_on(host.queue(), &tex, 1, 11, 0), DemoteStep::Hidden);
+        let step_b = tiled.step_demote_on(host.queue(), &tex, 1, 12, 0);
+        assert!(matches!(step_b, DemoteStep::Unmapped { freed, .. } if freed == u64::from(tiled.standard[0]) * TILE));
+        assert!(!tiled.has_tiles(0));
+        assert!(tiled.has_tiles(1));
+        assert_eq!(tiled.first_shown(), Some(1));
+
+        drop(tiled);
+        drop(tex);
+        let _ = reclaim_now_for_test();
     }
 }

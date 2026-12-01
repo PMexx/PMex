@@ -15,6 +15,7 @@
 //!   GTAO + bent normals + color bleeding + 5x5 bilateral/temporal denoiser + reflection rays).
 //! - `2` / `ultra`: `PMex SSRTGI` Ultra (320x180 horizon-based ray marching, 12 slices x 10 steps,
 //!   deep multi-meter bounce + enhanced color bleeding + reflection rays).
+//!
 //! Live-toggleable at runtime (`F1` -> `PMEX RTGI`).
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};

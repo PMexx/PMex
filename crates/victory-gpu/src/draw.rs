@@ -557,7 +557,7 @@ pub(crate) struct State {
     host_heaps_set: bool,
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
-    fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    fresh_tables: crate::fast::Map<(u64, u32, u64), FreshTable>,
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
@@ -565,9 +565,9 @@ pub(crate) struct State {
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
-    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_srv_slots: crate::fast::Map<(usize, u64), RootSlot>,
     /// Root UAVs bound as one-view tables in this list, likewise.
-    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_uav_slots: crate::fast::Map<(usize, u64), RootSlot>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
@@ -601,15 +601,107 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
-        for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n);
-        }
+        crate::descriptor::release_dynamic_batch(&self.dynamic);
+        self.dynamic.clear();
         self.fresh_tables.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.tables_gone = true;
     }
+
+    /// At a cut ([`State::replay`]): with `again` ([`cut_tables`]) all tables
+    /// made so far are not taken again. Their dynamic slots stay the list's
+    /// until it is done, as before: the parts before the cut read them.
+    fn tables_at_cut(&mut self, again: bool) {
+        let cuts = CUT_TABLES[0].fetch_add(1, Ordering::Relaxed) + 1;
+        if !again {
+            return;
+        }
+        let let_go = CUT_TABLES[1].fetch_add(self.fresh_tables.len() as u64, Ordering::Relaxed)
+            + self.fresh_tables.len() as u64;
+        self.fresh_tables.clear();
+        if cuts == 1 || cuts.is_multiple_of(10_000) {
+            tracing::info!(
+                cuts,
+                let_go,
+                "lists cut and replayed, tables made before a cut made again after it (VICTORY_CUT_TABLES=1), since the start"
+            );
+        }
+    }
+}
+
+/// Adapted from Whiplash-NVIDIA (GPL-3.0-or-later):
+/// Whether a list cut at a wait for a memory value makes all its descriptor
+/// tables again in the part after the cut ([`State::replay`]) instead of
+/// taking those made before it (`VICTORY_CUT_TABLES=1`; off by default).
+fn cut_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CUT_TABLES").is_some_and(|v| v == "1"))
+}
+
+static CUT_TABLES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Adapted from Whiplash-NVIDIA (GPL-3.0-or-later):
+/// `VICTORY_LIST_ALIAS_EXACT=1` (default off): views of new tables known
+/// ready in the list (`make_listed`'s `ready`) are made readable again when
+/// they show an aliased texture ([`aliased_view`]).
+fn list_alias_exact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_ALIAS_EXACT").is_some_and(|v| v == "1"))
+}
+
+static LIST_ALIAS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn aliased_view(view: &View) -> bool {
+    let placed;
+    let resource = match view {
+        View::Shader(r, _) => Some(*r),
+        View::Placed(..) => {
+            placed = crate::descriptor::host::placed_texture(view);
+            match placed.as_ref() {
+                Some(&View::Shader(r, _)) => Some(r),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    resource.is_some_and(|r| crate::resource::alias_of(r as This).is_some())
+}
+
+fn alias_label(view: &View) -> String {
+    let placed;
+    let resource = match view {
+        View::Shader(r, _) => Some(*r),
+        View::Placed(..) => {
+            placed = crate::descriptor::host::placed_texture(view);
+            match placed.as_ref() {
+                Some(&View::Shader(r, _)) => Some(r),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    match resource.and_then(|r| crate::resource::host_resource(r as This)) {
+        Some(t) => {
+            // SAFETY: a live resource.
+            let d = unsafe { t.GetDesc() };
+            format!("{}x{}x{} format {} levels {}", d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.MipLevels)
+        }
+        None => "(no host texture)".into(),
+    }
+}
+
+/// For the 5-second frame log lines.
+pub(crate) fn list_alias_line(frames: f64) {
+    if !list_alias_exact() {
+        return;
+    }
+    let f = frames.max(1.0);
+    let [a, b] = [0, 1].map(|i| LIST_ALIAS[i].swap(0, Ordering::Relaxed) as f64 / f);
+    tracing::info!(
+        "aliased views of new tables (VICTORY_LIST_ALIAS_EXACT=1) per frame: {a:.1} taken as ready made readable again, {b:.1} of them had their copy redone (a stale read without the switch)"
+    );
 }
 
 /// An experiment on the title's scissor rectangles (`VICTORY_SCISSOR_TEST=full`):
@@ -1620,6 +1712,7 @@ impl State {
         if let Some([min, max]) = self.depth_bounds {
             crate::draw::depth_bounds(list, min, max);
         }
+        self.tables_at_cut(cut_tables());
     }
 
     /// The user-data value of a root argument, as translated shaders read
@@ -3460,7 +3553,7 @@ impl State {
             let sync_bake = sync.is_some();
             let shows_other = !baking
                 && !sync_bake
-                && crate::resource::held_only()
+                && crate::resource::held_span_only()
                 && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle)));
             // A slot that shows nothing of it yet, or something else, shows it
             // when the upload has run too.
@@ -3511,6 +3604,10 @@ impl State {
             if crate::residency::upload_refused() {
                 served = false;
                 break;
+            }
+            if texture.is_none() && crate::resource::retrying(resource) {
+                tells.tell(index, write, Told::Held(frame + 1));
+                continue;
             }
             let title_fills = rest(6, || texture.is_some_and(crate::texture::title_written));
             if !title_fills {
@@ -4570,6 +4667,7 @@ impl State {
             }
         }
         let mut made = Few::default();
+        let mut retired = Vec::new();
         for group in &plan.groups {
             let slot = group.slot;
             if !selected_slot(&fresh, slot) {
@@ -4704,15 +4802,16 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
+            let mut copies = crate::descriptor::host::CopyBatch::new();
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
-                // A view this list has made before: its descriptor copied,
+                // A view this thread has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(mut listed) = host.make_listed_into(recording, words, index, &mut copies, &mut retired)
                 {
                     let kind = group
                         .entry(k)
@@ -4721,7 +4820,36 @@ impl State {
                     let was = (listed.ready, listed.tabled);
                     if let Some(kind) = kind {
                         let tested = TESTED_DEPTH.get();
-                        if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
+                        // (`VICTORY_LIST_ALIAS_EXACT=1`) A view of an aliased
+                        // texture is not known ready by the epoch alone: its
+                        // copy follows the source's writes (`crate::texture::alias`).
+                        let alias_view = (kind == ResourceType::Srv
+                            && list_alias_exact()
+                            && listed.ready.0 == list.epoch()
+                            && listed.ready.1 == tested.0)
+                            .then(|| crate::descriptor::host::listed_view(recording, words))
+                            .flatten()
+                            .filter(aliased_view);
+                        if let Some(view) = alias_view {
+                            let (epoch, steps) = (list.epoch(), list.deferred_steps());
+                            TESTED_DEPTH.set((tested.0, false));
+                            readable(list, kind, &view);
+                            let depth = TESTED_DEPTH.get().1;
+                            TESTED_DEPTH.set((tested.0, tested.1 || depth));
+                            LIST_ALIAS[0].fetch_add(1, Ordering::Relaxed);
+                            if list.epoch() != epoch || list.deferred_steps() != steps {
+                                LIST_ALIAS[1].fetch_add(1, Ordering::Relaxed);
+                                listed.ready = (list.epoch(), tested.0, depth);
+                                static SAID: AtomicU64 = AtomicU64::new(0);
+                                if SAID.fetch_add(1, Ordering::Relaxed) < 30 {
+                                    tracing::warn!(
+                                        view = %alias_label(&view),
+                                        pipeline = format_args!("{:#x}", self.pipeline),
+                                        "an aliased texture's copy redone where the list's views took it as ready (VICTORY_LIST_ALIAS_EXACT)"
+                                    );
+                                }
+                            }
+                        } else if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
                             if listed.ready.2 {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
@@ -4761,15 +4889,15 @@ impl State {
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
-                            host.make_null(index);
+                            host.make_null_into(index, &mut retired);
                             continue;
                         };
                         let slot = (std::ptr::from_ref(heap) as usize, index);
                         list.defer_constants(to, address as *const u8, size as usize, slot);
-                        host.constant_at(index, &buffer, gpu, size);
+                        host.constant_at_into(index, &buffer, gpu, size, &mut retired);
                     }
                     Some(view) => {
-                        host.make_at(index, &view);
+                        host.make_at_into(index, &view, &mut retired);
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
@@ -4791,15 +4919,17 @@ impl State {
                         }
                     }
                     None => {
-                        host.make_null(index);
+                        host.make_null_into(index, &mut retired);
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
                         }
                     }
                 }
             }
+            copies.flush();
             made.push((slot, first * 32));
         }
+        crate::host::retire_resources(retired);
         made
     }
 

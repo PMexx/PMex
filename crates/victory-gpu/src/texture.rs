@@ -103,6 +103,8 @@ pub(crate) struct Staging {
 #[derive(Default)]
 struct Last {
     hash: Option<Digest>,
+    /// Exact byte count hashed to produce `hash` (clamped to held/neighbor span).
+    hash_len: usize,
     asked: u64,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
@@ -756,7 +758,7 @@ pub(crate) struct Digest(u128);
 /// Whether `list` has recorded [`upload_from`]'s upload of `resource`
 /// from level `first` (or been asked to: see [`UPLOAD_STAGED`]).
 pub(crate) fn upload_listed(list: &HostList, resource: This, first: u32) -> bool {
-    let first = if crate::resource::held_only() { first } else { 0 };
+    let first = if crate::resource::held_span_only() { first } else { 0 };
     list.used(upload_key(resource, first))
 }
 
@@ -773,7 +775,7 @@ thread_local! {
 }
 
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
-    let first = if crate::resource::held_only() { first } else { 0 };
+    let first = if crate::resource::held_span_only() { first } else { 0 };
     let host_written = HOST_WRITTEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -829,7 +831,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     if staging.on_demand {
         let since = staging.waiting.load(Relaxed);
         if since != 0 && crate::host::long_ago(since, 1000, 2) {
-            if crate::resource::room_lately() {
+            if crate::residency::can_retry_sparse() && crate::resource::room_lately() {
                 staging.waiting.store(0, Relaxed);
                 staging.dirty.store(true, Relaxed);
                 crate::tiles::STATS[10].fetch_add(1, Relaxed);
@@ -864,7 +866,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         if no_wait() && fill_unlocked() {
             let there = match picking {
                 Some(there) if there != u64::MAX => there,
-                _ => mapped_bytes(staging.memory, staging.read),
+                _ => mapped_bytes(staging.memory, staging.held_read_len()),
             };
             staging.expected.store(there, Relaxed);
         }
@@ -889,7 +891,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     if no_wait() && fill_unlocked() {
         let there = match picking {
             Some(there) if there != u64::MAX => there,
-            _ => mapped_bytes(staging.memory, staging.read),
+            _ => mapped_bytes(staging.memory, staging.held_read_len()),
         };
         staging.expected.store(there, Relaxed);
     }
@@ -1324,6 +1326,83 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
     });
 }
 
+/// Whether a texture's mip chain is packed into one contiguous span of title
+/// memory starting at its tail and ending at mip 0, so clamping by neighbor
+/// start (`next_start`) truncates only unused upper mips. Multi-slice arrays,
+/// cubes, and 3D textures lay out each slice/brick separately or interleave
+/// from `bytes_from(mip)` for every mip, so clamping them would zero-skip every
+/// subresource in `detile_mip`.
+fn layout_clamps_by_neighbor(layout: &victory_formats::texture::Layout) -> bool {
+    layout.slices == 1
+        && !layout.thick
+        && layout.desc.dimension != victory_formats::texture::Dimension::Tex3d
+        && layout.desc.samples == 1
+}
+
+/// Computes the safe title-memory byte length belonging to a texture upload:
+/// clamped to the viewed mip span (`first_viewed.max(staged_first)..`) and
+/// neighbor start (`limit`) ONLY for sparse (`on_demand`) single-slice 2D
+/// textures whose host SRVs clamp `MostDetailedMip` to mapped levels.
+/// Non-sparse (`!on_demand`) textures and multi-slice/3D layouts keep their
+/// full `staged_read` so `detile_mip` never zero-fills mip 0 while a host SRV
+/// still samples `MostDetailedMip = 0`.
+fn clamped_held_bytes(
+    layout: &victory_formats::texture::Layout,
+    staged_first: u32,
+    staged_read: usize,
+    on_demand: bool,
+    first_viewed: u32,
+    limit: u64,
+) -> usize {
+    if !on_demand || !layout_clamps_by_neighbor(layout) {
+        return staged_read;
+    }
+    let effective_first = first_viewed.max(staged_first);
+    let from = crate::resource::read_from(layout, effective_first);
+    let mut bytes = (staged_read as u64).min(layout.bytes_from(from));
+    if limit != 0 && limit != u64::MAX {
+        bytes = bytes.min(limit);
+    }
+    bytes as usize
+}
+
+/// Drops any mip bit from `held` whose tiled byte span (`layout.bytes_from(mip)`)
+/// exceeds the actually-read `tiled_len`, so `Staging::detiled` never advertises
+/// a mip that had to be zero-skipped during detiling.
+fn mask_fitting_mips(layout: &victory_formats::texture::Layout, held: u32, tiled_len: u64) -> u32 {
+    if held == 0 || held == u32::MAX {
+        return held;
+    }
+    let mips = layout.mips.len().min(32) as u32;
+    let mut keep = held;
+    for mip in 0..mips {
+        if keep & (1 << mip) != 0 && layout.bytes_from(mip) > tiled_len {
+            keep &= !(1 << mip);
+        }
+    }
+    keep
+}
+
+/// Detiles one `(mip, slice)` subresource from `tiled` into `linear`, zeroing
+/// `linear` and returning `Ok(false)` when the mip is unheld or exceeds the
+/// clamped `tiled` byte length so coarser mips still detile cleanly.
+fn detile_mip(
+    layout: &victory_formats::texture::Layout,
+    held: u32,
+    tiled: &[u8],
+    part: (u32, u32),
+    linear: &mut [u8],
+    pitches: (usize, usize),
+) -> Result<bool, victory_formats::texture::Error> {
+    let (mip, slice) = part;
+    if (mip < 32 && held & (1 << mip) == 0) || layout.bytes_from(mip) > tiled.len() as u64 {
+        linear.fill(0);
+        return Ok(false);
+    }
+    layout.detile(tiled, mip, slice, linear, pitches.0, pitches.1)?;
+    Ok(true)
+}
+
 impl Staging {
     /// Levels on demand: what says, beside the mapping, which levels of
     /// the texture are the title's now. First the lowest level a live view
@@ -1387,9 +1466,28 @@ impl Staging {
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Last::default();
     }
 
-    /// The title memory the texture is read from: address and bytes.
+    /// The actually-held byte span of title memory belonging to this texture:
+    /// clamped by viewed mip and `next_start` ONLY for sparse (`on_demand`)
+    /// single-slice 2D textures whose host SRVs clamp `MostDetailedMip`.
+    fn held_read_len(&self) -> usize {
+        if self.on_demand && layout_clamps_by_neighbor(&self.layout) {
+            let current = self.judgement();
+            clamped_held_bytes(
+                &self.layout,
+                self.first,
+                self.read,
+                true,
+                current[0] as u32,
+                current[1],
+            )
+        } else {
+            self.read
+        }
+    }
+
+    /// The title memory the texture is read from: address and clamped held bytes.
     pub(crate) fn memory(&self) -> (usize, usize) {
-        (self.memory as usize, self.read)
+        (self.memory as usize, self.held_read_len())
     }
 
     /// The title's level and the array slice of the staging buffer's part
@@ -1402,8 +1500,13 @@ impl Staging {
     /// The host copy holds what the staging buffer was filled from
     /// ([`unchanged`]).
     fn note_held(&self) {
-        let hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
-        *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
+        let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let held = last.hash.map(|hash| {
+            let len = if last.hash_len != 0 { last.hash_len } else { self.held_read_len() };
+            (self.first, len, hash)
+        });
+        drop(last);
+        *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = held;
     }
 
     /// Detiles the texture memory into the staging buffer if it changed
@@ -1441,7 +1544,10 @@ impl Staging {
     }
 
     fn refresh_timed(&self) -> usize {
-        let size = self.read;
+        let size = self.held_read_len();
+        if size == 0 {
+            return 0;
+        }
         let start = self.memory as usize;
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
@@ -1556,10 +1662,11 @@ impl Staging {
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
                 let hash = digest(read);
-                if last.hash == Some(hash) {
+                if last.hash == Some(hash) && last.hash_len == size {
                     return false;
                 }
                 last.hash = Some(hash);
+                last.hash_len = size;
                 if read.iter().all(|&b| b == 0) {
                     return false;
                 }
@@ -1584,10 +1691,11 @@ impl Staging {
                 let hash = digest(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-                if last.hash == Some(hash) {
+                if last.hash == Some(hash) && last.hash_len == size {
                     return size;
                 }
                 last.hash = Some(hash);
+                last.hash_len = size;
                 found_blind(last);
                 self.detile(tiled);
                 #[cfg(feature = "diagnostics")]
@@ -1601,10 +1709,11 @@ impl Staging {
         let hash = digest(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-        if last.hash == Some(hash) {
+        if last.hash == Some(hash) && last.hash_len == size {
             return size;
         }
         last.hash = Some(hash);
+        last.hash_len = size;
         found_blind(last);
         self.detile(tiled);
         #[cfg(feature = "diagnostics")]
@@ -1626,8 +1735,9 @@ impl Staging {
                 return false;
             }
             let hash = digest(read);
-            if last.hash != Some(hash) {
+            if last.hash != Some(hash) || last.hash_len != size {
                 last.hash = Some(hash);
+                last.hash_len = size;
                 self.detile(read);
             }
             true
@@ -1659,8 +1769,9 @@ impl Staging {
                 return false;
             }
             let hash = digest(read);
-            if last.hash != Some(hash) {
+            if last.hash != Some(hash) || last.hash_len != size {
                 last.hash = Some(hash);
+                last.hash_len = size;
                 self.detile(read);
                 changed = true;
             }
@@ -1694,6 +1805,7 @@ impl Staging {
             }
             if got != 0 {
                 last.hash = Some(digest(read));
+                last.hash_len = size;
                 self.detile(read);
             }
             got
@@ -1716,12 +1828,15 @@ impl Staging {
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
         // that gives levels their memory goes by this answer.
+        let tiled_len = tiled.len() as u64;
         let held = if self.on_demand {
             use std::sync::atomic::Ordering::Relaxed;
             let judged = self.judgement();
+            let raw = self.held_levels(judged);
+            let held = mask_fitting_mips(&self.layout, raw, tiled_len);
+            let stored_limit = if held != raw { judged[1].min(tiled_len) } else { judged[1] };
             self.judged[0].store(judged[0], Relaxed);
-            self.judged[1].store(judged[1], Relaxed);
-            let held = self.held_levels(judged);
+            self.judged[1].store(stored_limit, Relaxed);
             self.detiled.store(held, Relaxed);
             held
         } else {
@@ -1748,15 +1863,14 @@ impl Staging {
             let linear = unsafe {
                 std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
             };
-            if mip < 32 && held & (1 << mip) == 0 {
-                // Not the title's: zeros, not what lies in that memory.
-                linear.fill(0);
-                continue;
-            }
-            if let Err(e) =
-                self.layout
-                    .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
-            {
+            if let Err(e) = detile_mip(
+                &self.layout,
+                held,
+                tiled,
+                (mip, slice),
+                linear,
+                (pitch, pitch * rows as usize),
+            ) {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
                 return;
             }
@@ -1771,6 +1885,17 @@ pub(crate) fn unstage(resource: This) {
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = map.as_mut() {
         map.remove(&(resource as usize));
+    }
+}
+
+/// Marks an active sparse texture's staging entry as `waiting` after top-mip
+/// demotion so once VRAM/commit recovers it can re-promote cleanly without waiting
+/// for a full title rewrite. Adapted from Whiplash-NVIDIA (GPL-3.0-or-later).
+pub(crate) fn mark_waiting(resource: This) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(staging) = map.as_ref().and_then(|m| m.get(&(resource as usize))) {
+        staging.waiting.store(crate::host::moment().max(1), Relaxed);
     }
 }
 
@@ -1846,7 +1971,7 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     let Some(copy) = crate::resource::made_copy(resource) else {
         return false;
     };
-    let Some((from, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
+    let Some((from, held_len, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
         return false;
     };
     let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
@@ -1859,7 +1984,17 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     if from > crate::resource::read_from(layout, first).max(copy.base) {
         return false;
     }
-    let size = layout.bytes_from(from) as usize;
+    let span = layout.bytes_from(from);
+    let sparse_clamp = copy.tiled.is_some() && layout_clamps_by_neighbor(layout);
+    let clamped = if sparse_clamp && crate::resource::held_span_only() {
+        let start = memory as u64;
+        let limit = crate::descriptor::host::next_start(start, start.saturating_add(span))
+            .map_or(u64::MAX, |at| at - start);
+        span.min(limit) as usize
+    } else {
+        span as usize
+    };
+    let size = if held_len != 0 { held_len.min(clamped) } else { clamped };
     with_read(size, |read| {
         if crate::host::read_there(memory, read) == 0 {
             return false;
@@ -1869,12 +2004,21 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
 }
 
 /// Where the levels from `first` on of a title texture are: address and
-/// bytes.
+/// held bytes (neighbor-clamped only for sparse single-slice 2D textures).
 pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     let layout = crate::resource::texture_layout(&desc)?;
     let layout = &layout.planes[0].layout;
-    Some((memory as u64, layout.bytes_from(crate::resource::read_from(layout, first))))
+    let start = memory as u64;
+    let span = layout.bytes_from(crate::resource::read_from(layout, first));
+    let sparse_clamp = crate::resource::host_tiled(resource).is_some() && layout_clamps_by_neighbor(layout);
+    let len = if sparse_clamp && crate::resource::held_span_only() {
+        crate::descriptor::host::next_start(start, start.saturating_add(span))
+            .map_or(span, |at| span.min(at - start))
+    } else {
+        span
+    };
+    Some((start, len))
 }
 
 pub(crate) fn is_staged(resource: This) -> bool {
@@ -1904,13 +2048,14 @@ pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
         let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
         map.as_ref()?.get(&(resource as usize))?.clone()
     };
+    let len = s.held_read_len();
     let whole = !ask
         || if *ALL.get_or_init(|| std::env::var_os("VICTORY_STAGED_ASK_ALL").is_some_and(|v| v == "1")) {
-            committed(s.memory, s.read)
+            committed(s.memory, len)
         } else {
-            !crate::resource::at_title_address(resource) || all_there(s.memory, s.read)
+            !crate::resource::at_title_address(resource) || all_there(s.memory, len)
         };
-    Some((s.read as u64, whole))
+    Some((len as u64, whole))
 }
 
 /// Whether all of `[at, at + len)` is mapped: by the runtime's views of
@@ -2014,11 +2159,19 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
             )
         } != 0;
         for (i, entry) in info[..n].iter().enumerate() {
+            let addr = (page + i) * KERNEL_PAGE;
+            // Class 2 GPU-owned 64 KiB blocks are committed in title RAM and
+            // guarded at the OS level; treat them as committed without reading
+            // them (which would trigger a VEH fault and demote the block).
+            if crate::gpu_owned::is_owned_block(addr / crate::gpu_owned::BLOCK) {
+                there += 1;
+                continue;
+            }
             // Bit 0 of the answer: the page is in the working set.
             // SAFETY: plain data the query filled in.
             let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
             let mut byte = [0u8];
-            if valid || crate::host::read_into(((page + i) * KERNEL_PAGE) as *const u8, &mut byte) {
+            if valid || crate::host::read_into(addr as *const u8, &mut byte) {
                 there += 1;
             } else if all {
                 return (there, of);
@@ -2034,6 +2187,11 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
     let mut p = at as usize;
     let end = p + len;
     while p < end {
+        if crate::gpu_owned::is_owned_block(p / crate::gpu_owned::BLOCK) {
+            let next_block = (p / crate::gpu_owned::BLOCK + 1) * crate::gpu_owned::BLOCK;
+            p = next_block;
+            continue;
+        }
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
@@ -2100,6 +2258,12 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     }
     let (mut p, mut there) = (start, 0u64);
     while p < end {
+        if crate::gpu_owned::is_owned_block(p / crate::gpu_owned::BLOCK) {
+            let next_block = ((p / crate::gpu_owned::BLOCK + 1) * crate::gpu_owned::BLOCK).min(end);
+            there += (next_block - p) as u64;
+            p = next_block;
+            continue;
+        }
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
@@ -2585,6 +2749,58 @@ mod allocation_costs {
         seen.dedup();
         assert_eq!(seen.len(), n);
         assert_eq!(digest(&text), digest(&text.clone()));
+    }
+
+    #[test]
+    fn clamped_held_bytes_never_reads_unheld_mips_or_neighbor_textures() {
+        let words = [3u32, 0, 0, 0, 1024, 0, 1024, 0xb_0001, 98, 1, 0, 0x105, 0, 0];
+        // SAFETY: 56 bytes in `ResourceDesc` layout.
+        let desc = unsafe { words.as_ptr().cast::<crate::resource::ResourceDesc>().read_unaligned() };
+        let layout = crate::resource::texture_layout(&desc).expect("BC7 layout").planes[0].layout.clone();
+        let full = layout.size as usize;
+        let from3 = layout.bytes_from(3) as usize;
+        assert!(from3 * 16 < full, "mip 3..10 ({from3}) must be << full mip 0..10 ({full})");
+
+        assert_eq!(super::clamped_held_bytes(&layout, 0, full, true, 3, u64::MAX), from3);
+        assert_eq!(super::clamped_held_bytes(&layout, 0, full, true, 0, u64::MAX), full);
+        let neighbor = 0x6000u64;
+        assert!(neighbor < full as u64);
+        assert_eq!(super::clamped_held_bytes(&layout, 0, full, true, 0, neighbor), neighbor as usize);
+        assert_eq!(super::clamped_held_bytes(&layout, 0, full, false, 0, neighbor), full);
+
+        let all_mips = (1u32 << layout.mips.len()) - 1;
+        assert_eq!(super::mask_fitting_mips(&layout, all_mips, from3 as u64), all_mips & !0b111);
+    }
+
+    #[test]
+    fn detile_mip_skips_truncated_upper_mips_and_detiles_coarser_mips() {
+        let words = [3u32, 0, 0, 0, 1024, 0, 1024, 0xb_0001, 98, 1, 0, 0x105, 0, 0];
+        // SAFETY: 56 bytes in `ResourceDesc` layout.
+        let desc = unsafe { words.as_ptr().cast::<crate::resource::ResourceDesc>().read_unaligned() };
+        let layout = crate::resource::texture_layout(&desc).expect("BC7 layout").planes[0].layout.clone();
+        let from3 = layout.bytes_from(3) as usize;
+        let tiled = vec![0x5au8; from3];
+        for (mip, m) in layout.mips.iter().enumerate() {
+            let pitch = (m.width as usize * layout.desc.element_bytes as usize).next_multiple_of(256);
+            let len = pitch * m.height as usize;
+            let mut linear = vec![0xffu8; len];
+            let detiled = super::detile_mip(
+                &layout,
+                u32::MAX,
+                &tiled,
+                (mip as u32, 0),
+                &mut linear,
+                (pitch, len),
+            )
+            .expect("truncated mip must zero-skip instead of failing detile");
+            if mip < 3 {
+                assert!(!detiled, "mip {mip} exceeds tiled.len() and must be skipped");
+                assert!(linear.iter().all(|&b| b == 0), "skipped mip {mip} must be zeroed");
+            } else {
+                assert!(detiled, "coarser mip {mip} must still detile cleanly");
+                assert!(linear.contains(&0x5a), "coarser mip {mip} must contain detiled texels");
+            }
+        }
     }
 
     /// What a texture met for the first time costs, by step, in

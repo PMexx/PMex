@@ -340,6 +340,24 @@ fn stale(pushed_at: impl Iterator<Item = u64>, now: u64, max_age: u64) -> usize 
     pushed_at.take_while(|&t| now.saturating_sub(t) > max_age).count()
 }
 
+/// Releases excess idle host lists down to `keep` under host memory pressure.
+#[cfg(windows)]
+pub(crate) fn trim_idle(keep: usize) {
+    let mut dropped = Vec::new();
+    {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        while idle.0.len() > keep {
+            if let Some(item) = idle.0.pop() {
+                idle.1 -= item.1;
+                dropped.push(item);
+            }
+        }
+    }
+    for Idle(list, _, _) in dropped {
+        list.give_prelude();
+    }
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
@@ -1573,6 +1591,10 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
             return;
         }
         list.defer(move || {
+            if crate::gpu_owned::any_owned() {
+                crate::gpu_owned::demote_range(src as usize, len, "copy_memory_src");
+                crate::gpu_owned::demote_range(dst as usize, len, "copy_memory_dst");
+            }
             if crate::texture::committed(src as *const u8, len)
                 && crate::texture::committed(dst as *const u8, len)
             {
@@ -2130,6 +2152,8 @@ impl ValueWait {
         if self.address == 0 {
             return true;
         }
+        #[cfg(windows)]
+        crate::gpu_owned::pin_class4_range(self.address as usize, bytes, "value_wait");
         static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *ASK.get_or_init(|| std::env::var_os("VICTORY_WAIT_ASK").is_some_and(|v| v == "1"))
             && !crate::texture::committed(self.address as *const u8, bytes)

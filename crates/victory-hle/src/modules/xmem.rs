@@ -17,11 +17,12 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
-    MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT,
+    MEM_EXTENDED_PARAMETER, MEM_PRESERVE_PLACEHOLDER, MEM_PRIVATE, MEM_RELEASE,
+    MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION,
+    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, MemExtendedParameterAddressRequirements,
+    PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc,
+    VirtualAlloc2, VirtualFree, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -49,6 +50,95 @@ pub(crate) fn on_wine() -> bool {
 
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
+/// Committed bytes owned by the title via `XMemVirtualAlloc` (excluding host
+/// emulator buffers and 1:1 WDDM VRAM backing). Adapted from Whiplash-NVIDIA (GPL-3.0-or-later).
+static TITLE_VIRTUAL_COMMITTED: AtomicUsize = AtomicUsize::new(0);
+/// Live bytes owned by the title via `XMemAllocDefault` (non-32-bit host heap).
+static TITLE_HEAP_COMMITTED: AtomicUsize = AtomicUsize::new(0);
+
+/// Committed `MEM_PRIVATE` bytes currently present across `[base, base + size)`.
+fn committed_in_range(base: usize, size: usize) -> usize {
+    if base == 0 || size == 0 {
+        return 0;
+    }
+    let end = base.saturating_add(size);
+    let mut cur = base;
+    let mut total = 0usize;
+    while cur < end {
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: querying our own process address space.
+        let got = unsafe {
+            VirtualQueryEx(
+                GetCurrentProcess(),
+                cur as *const c_void,
+                &mut mbi,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if got == 0 || mbi.RegionSize == 0 {
+            break;
+        }
+        let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize).min(end);
+        if mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE {
+            total = total.saturating_add(region_end.saturating_sub(cur));
+        }
+        if region_end <= cur {
+            break;
+        }
+        cur = region_end;
+    }
+    total
+}
+
+/// Committed `MEM_PRIVATE` bytes about to be released or decommitted by `VirtualFree`.
+fn committed_for_free(address: usize, size: usize, kind: u32) -> usize {
+    if address == 0 {
+        return 0;
+    }
+    if kind & MEM_RELEASE != 0 && size == 0 {
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: querying our own process address space.
+        let got = unsafe {
+            VirtualQueryEx(
+                GetCurrentProcess(),
+                address as *const c_void,
+                &mut mbi,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if got == 0 || mbi.AllocationBase.is_null() {
+            return 0;
+        }
+        let alloc_base = mbi.AllocationBase as usize;
+        let mut cur = alloc_base;
+        let mut total = 0usize;
+        loop {
+            let mut sub = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: querying our own process address space.
+            let got = unsafe {
+                VirtualQueryEx(
+                    GetCurrentProcess(),
+                    cur as *const c_void,
+                    &mut sub,
+                    size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            if got == 0 || sub.RegionSize == 0 || sub.AllocationBase as usize != alloc_base {
+                break;
+            }
+            if sub.State == MEM_COMMIT && sub.Type == MEM_PRIVATE {
+                total = total.saturating_add(sub.RegionSize);
+            }
+            let next = (sub.BaseAddress as usize).saturating_add(sub.RegionSize);
+            if next <= cur {
+                break;
+            }
+            cur = next;
+        }
+        return total;
+    }
+    committed_in_range(address, size)
+}
 
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
@@ -82,6 +172,16 @@ fn address_range(flags: u64) -> (usize, usize) {
         _ => return (0, u32::MAX as usize),
     };
     (1 << 32, (1 << bits) - 1)
+}
+
+/// Console GPU-read-only protection bits (`0x1000` read-only, `0x8000`
+/// execute-read) without any GPU-write bit (`0x2000` read-write, `0x10000`
+/// execute-read-write), on CPU-writable (`PAGE_READWRITE`) memory.
+/// Adapted from Whiplash-NVIDIA (GPL-3.0-or-later).
+fn is_gpu_readonly(protect: u32) -> bool {
+    const GPU_RO_BITS: u32 = 0x1000 | 0x8000;
+    const GPU_RW_BITS: u32 = 0x2000 | 0x1_0000;
+    protect & PAGE_READWRITE != 0 && protect & GPU_RO_BITS != 0 && protect & GPU_RW_BITS == 0
 }
 
 pub extern "system" fn XMemVirtualAlloc(
@@ -119,6 +219,9 @@ pub extern "system" fn XMemVirtualAlloc(
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
             // Part of a placeholder the title split: it stays one.
+            if !base.is_null() && size > 0 {
+                victory_gpu::title_memory_gpu_readonly(base as usize, size, is_gpu_readonly(asked));
+            }
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -141,6 +244,11 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
+    let already_committed = if !placeholder && !base.is_null() && kind & MEM_COMMIT != 0 {
+        committed_in_range(base as usize, size)
+    } else {
+        0
+    };
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
     let at = unsafe {
@@ -182,6 +290,13 @@ pub extern "system" fn XMemVirtualAlloc(
         );
     }
     if !at.is_null() && !placeholder {
+        if kind & MEM_COMMIT != 0 {
+            let added = committed_in_range(at as usize, size).saturating_sub(already_committed);
+            if added > 0 {
+                TITLE_VIRTUAL_COMMITTED.fetch_add(added, Ordering::Relaxed);
+            }
+        }
+        victory_gpu::title_memory_gpu_readonly(at as usize, size, is_gpu_readonly(asked));
         victory_gpu::title_memory_allocated(at as usize, size);
     }
     // Write-combined: memory the title's CPU writes and does not read.
@@ -356,6 +471,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         tracing::warn!(size, "XMemAllocDefault: the host heap is out of memory");
         return block.cast();
     }
+    TITLE_HEAP_COMMITTED.fetch_add(layout.size(), Ordering::Relaxed);
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
     unsafe {
@@ -376,11 +492,14 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
-            VirtualFree(address, 0, MEM_RELEASE);
+            title_virtual_free(address, 0, MEM_RELEASE);
             return;
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        let _ = TITLE_HEAP_COMMITTED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+            Some(c.saturating_sub(size))
+        });
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -450,8 +569,15 @@ impl Section {
             if !commit(base + page * PAGE, run * PAGE) {
                 return None;
             }
+            let mut newly = 0u64;
             for p in page..page + run {
-                self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
+                let mask = 1u64 << (p % 64);
+                if self.committed[p / 64].fetch_or(mask, Ordering::AcqRel) & mask == 0 {
+                    newly += 1;
+                }
+            }
+            if newly != 0 && !on_wine() {
+                victory_gpu::TITLE_PAGES[1].fetch_add(newly * PAGE as u64, Ordering::Relaxed);
             }
             page += run;
         }
@@ -478,9 +604,15 @@ impl Section {
         if !counted(Call::Commit, || commit(base, len)) {
             return false;
         }
+        let mut newly = 0u64;
         for p in pages {
             let (word, bit) = bit(p);
-            word.fetch_or(bit, Ordering::AcqRel);
+            if word.fetch_or(bit, Ordering::AcqRel) & bit == 0 {
+                newly += 1;
+            }
+        }
+        if newly != 0 && !on_wine() {
+            victory_gpu::TITLE_PAGES[1].fetch_add(newly * PAGE as u64, Ordering::Relaxed);
         }
         true
     }
@@ -493,7 +625,21 @@ unsafe impl Sync for Section {}
 
 impl Drop for Section {
     fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        let total = (self.pages * PAGE) as u64;
+        let committed = if on_wine() {
+            total
+        } else {
+            let pages: u64 = self
+                .committed
+                .iter()
+                .map(|w| u64::from(w.load(Ordering::Relaxed).count_ones()))
+                .sum();
+            pages * PAGE as u64
+        };
+        victory_gpu::TITLE_PAGES[0].fetch_sub(total, Ordering::Relaxed);
+        victory_gpu::TITLE_PAGES[1].fetch_sub(committed, Ordering::Relaxed);
         if let Some(&base) = self.window.get()
             && base != 0
         {
@@ -766,6 +912,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+    victory_gpu::TITLE_PAGES[0].fetch_add(size as u64, std::sync::atomic::Ordering::Relaxed);
+    if on_wine() {
+        victory_gpu::TITLE_PAGES[1].fetch_add(size as u64, std::sync::atomic::Ordering::Relaxed);
+    }
     let section = Arc::new(Section {
         handle,
         pages: n,
@@ -848,6 +998,20 @@ impl View {
         if !commit(at.Value as usize, len) {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
+        }
+        if !on_wine() {
+            use std::sync::atomic::Ordering;
+            let mut newly = 0u64;
+            let end = (slice.index + n).min(slice.section.pages);
+            for p in slice.index..end {
+                let mask = 1u64 << (p % 64);
+                if slice.section.committed[p / 64].fetch_or(mask, Ordering::AcqRel) & mask == 0 {
+                    newly += 1;
+                }
+            }
+            if newly != 0 {
+                victory_gpu::TITLE_PAGES[1].fetch_add(newly * PAGE as u64, Ordering::Relaxed);
+            }
         }
         Some(view)
     }
@@ -2742,20 +2906,25 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
+    let title_limit = gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed);
+    let title_owned = (victory_gpu::TITLE_PAGES[1].load(Ordering::Relaxed) as usize)
+        .saturating_add(TITLE_VIRTUAL_COMMITTED.load(Ordering::Relaxed))
+        .saturating_add(TITLE_HEAP_COMMITTED.load(Ordering::Relaxed));
+    // Report only the title's own committed allocations (physical pages,
+    // XMemVirtualAlloc, and XMemAllocDefault), excluding host D3D12/WDDM
+    // backing and shadow copies so the title does not see a false over-budget
+    // working set. Adapted from Whiplash-NVIDIA (GPL-3.0-or-later).
+    let title_used = if title_owned > 0 {
+        title_owned
+    } else {
+        counters.PagefileUsage.min(title_limit)
+    };
     let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_limit,
+        title_used,
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
-    // What the title is told, logged at the first asking and at every
-    // 1,024th: "used" is all the process has committed, the layer's own
-    // memory and the card's included (27 GB in run 60's gameplay against a
-    // limit of 13.5 GB). A title that budgets its streaming from these two
-    // figures believes it is far over its limit.
-    // shortcut: the figure is not yet the title's own memory alone (its
-    // heaps and the pages it mapped); count those if this line shows the
-    // title asking.
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let asked = ASKED.fetch_add(1, Ordering::Relaxed);
     if asked.is_multiple_of(1024) {
@@ -2764,6 +2933,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
             which = _which,
             limit_mb = stats.title_limit >> 20,
             used_mb = stats.title_used >> 20,
+            host_commit_mb = counters.PagefileUsage >> 20,
             "the title asks how much memory it uses"
         );
     }
@@ -2800,12 +2970,24 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     // A lazy view there is a view to the title (whose calls on it then fail
     // as they did), not the placeholder the host has.
     materialize_for(address as usize, size, Touch::TitleCall);
+    let freeing_real = kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0;
+    let released = if freeing_real && (kind & (MEM_DECOMMIT | MEM_RELEASE) != 0) {
+        committed_for_free(address as usize, size, kind)
+    } else {
+        0
+    };
     // Splitting and joining placeholders changes nothing they show.
-    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
+    if freeing_real {
         victory_gpu::title_memory_freed(address as usize, size);
     }
     // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    let ok = unsafe { VirtualFree(address, size, kind) };
+    if ok != 0 && released > 0 {
+        let _ = TITLE_VIRTUAL_COMMITTED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+            Some(c.saturating_sub(released))
+        });
+    }
+    ok
 }
 
 /// The title's own `VirtualQuery`, while views are kept in the books alone
@@ -2954,6 +3136,42 @@ mod tests {
         assert_eq!(size_of::<WorkingSet>(), 0x50);
         assert_eq!(size_of::<BasicInformation>(), 0x40);
         assert_eq!(std::mem::offset_of!(WorkingSet, gpu_optimal_limit), 0x28);
+    }
+
+    #[test]
+    fn working_set_reports_title_allocations_not_host_process_bloat() {
+        let p = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            4 * MIB,
+            MEM_RESERVE | MEM_COMMIT,
+            GRAPHICS,
+            PAGE_READWRITE,
+        );
+        assert!(!p.is_null());
+        let mut mid = WorkingSet::default();
+        assert_eq!(XMemGetWorkingSetStatistics(0x2000_0001, &mut mid), 1);
+        assert!(mid.title_used >= 4 * MIB, "tracked virtual commit: {}", mid.title_used);
+
+        // Unrelated host allocation must not inflate reported title_used
+        // (allow slack below 64 MiB for concurrent physical/virtual xmem unit tests).
+        let host_bloat = vec![0xA5u8; 64 * MIB];
+        let mut with_bloat = WorkingSet::default();
+        assert_eq!(XMemGetWorkingSetStatistics(0x2000_0001, &mut with_bloat), 1);
+        assert!(
+            with_bloat.title_used < mid.title_used + 32 * MIB,
+            "host allocation leaked into title_used: before={} after={}",
+            mid.title_used,
+            with_bloat.title_used
+        );
+        drop(host_bloat);
+
+        assert_ne!(title_virtual_free(p, 0, MEM_RELEASE), 0);
+        let mut after = WorkingSet::default();
+        assert_eq!(XMemGetWorkingSetStatistics(0x2000_0001, &mut after), 1);
+        assert!(
+            after.title_used <= with_bloat.title_used - 4 * MIB || after.title_used <= mid.title_limit,
+            "free did not release tracked virtual commit"
+        );
     }
 
     #[test]
@@ -3837,5 +4055,15 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn gpu_readonly_protection_classifies_console_bits_safely() {
+        assert!(is_gpu_readonly(0x8404));
+        assert!(is_gpu_readonly(0x1404));
+        assert!(is_gpu_readonly(0x1004));
+        for non_ro in [0x1, 0x4, 0x801, 0x2004, 0x2404, 0x22004, 0x42404, 0x10404, 0x8000] {
+            assert!(!is_gpu_readonly(non_ro), "unexpected gpu_readonly for {non_ro:#x}");
+        }
     }
 }

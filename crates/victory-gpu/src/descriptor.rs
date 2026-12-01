@@ -506,6 +506,7 @@ pub(crate) fn sync_heaps() {
                     // Read where they are, each record once, and compared
                     // as it is read (`host::Copied::changes_in_place`).
                     let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
+                    crate::gpu_owned::pin_class4_range(from, to.saturating_sub(from), "heap_sync");
                     changed.clear();
                     // SAFETY: as below; title memory is read by a copy that
                     // fails where a page is not there.
@@ -856,6 +857,34 @@ pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
         host.release(id, first, n);
+    }
+}
+
+/// Gives back multiple dynamic slot ranges `(heap, id, first, n)` under one
+/// `SHADER_HEAPS` read lock, batching adjacent ranges for the same heap.
+#[cfg(windows)]
+pub(crate) fn release_dynamic_batch(slots: &[(usize, u64, u32, u32)]) {
+    if slots.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut batch: Vec<(u32, u32)> = Vec::new();
+    let mut i = 0;
+    while i < slots.len() {
+        let (heap, id, first, n) = slots[i];
+        batch.clear();
+        batch.push((first, n));
+        i += 1;
+        while i < slots.len() && slots[i].0 == heap && slots[i].1 == id {
+            batch.push((slots[i].2, slots[i].3));
+            i += 1;
+        }
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release_batch(id, &batch);
+        }
     }
 }
 
@@ -1691,6 +1720,7 @@ pub(crate) fn forget(resource: usize) {
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
+    let mut removed = false;
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -1704,6 +1734,11 @@ pub(crate) fn forget(resource: usize) {
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
+        removed = true;
+    }
+    #[cfg(windows)]
+    if removed {
+        host::bump_view_cache_epoch();
     }
 }
 

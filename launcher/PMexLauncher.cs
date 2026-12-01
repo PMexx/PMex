@@ -2,17 +2,20 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
 using System.Windows.Forms;
 
-[assembly: AssemblyTitle("PMex Başlatıcı")]
+[assembly: AssemblyTitle("PMex Launcher")]
 [assembly: AssemblyProduct("PMex")]
-[assembly: AssemblyDescription("PMex Grafik, Performans, Profil ve Türkçe Dil Seçim Arayüzü")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyDescription("PMex Portable Graphics, Performance, Profile & Language Launcher")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 
 namespace PMexLauncher
 {
@@ -51,20 +54,54 @@ namespace PMexLauncher
     class OptionDef
     {
         public string Key;
-        public string Label;
+        public string LabelTr;
+        public string LabelEn;
         public string DefaultVal;
         public string[] Values;
-        public string[] Names;
-        public string Hint;
+        public string[] NamesTr;
+        public string[] NamesEn;
+        public string HintTr;
+        public string HintEn;
+        public bool Advanced;
 
-        public OptionDef(string key, string label, string defVal, string[] values, string[] names, string hint)
+        public OptionDef(
+            string key,
+            string labelTr,
+            string labelEn,
+            string defVal,
+            string[] values,
+            string[] namesTr,
+            string[] namesEn,
+            string hintTr,
+            string hintEn,
+            bool advanced
+        )
         {
             Key = key;
-            Label = label;
+            LabelTr = labelTr;
+            LabelEn = labelEn;
             DefaultVal = defVal;
             Values = values;
-            Names = names;
-            Hint = hint;
+            NamesTr = namesTr;
+            NamesEn = namesEn;
+            HintTr = hintTr;
+            HintEn = hintEn;
+            Advanced = advanced;
+        }
+
+        public string GetLabel(bool isTr)
+        {
+            return isTr ? LabelTr : LabelEn;
+        }
+
+        public string[] GetNames(bool isTr)
+        {
+            return isTr ? NamesTr : NamesEn;
+        }
+
+        public string GetHint(bool isTr)
+        {
+            return isTr ? HintTr : HintEn;
         }
     }
 
@@ -97,6 +134,19 @@ namespace PMexLauncher
                 }
             }
             catch { }
+            int schema = 0;
+            string schemaRaw;
+            if (s.map.TryGetValue("schema", out schemaRaw)) int.TryParse(schemaRaw, out schema);
+            if (schema < 18)
+            {
+                string tex;
+                if (s.map.TryGetValue("textures", out tex) && string.Equals(tex, "sharp", StringComparison.OrdinalIgnoreCase))
+                {
+                    s.map["textures"] = "ondemand";
+                }
+                s.map["schema"] = "18";
+                s.Save();
+            }
             return s;
         }
 
@@ -132,30 +182,90 @@ namespace PMexLauncher
     {
         static readonly Color BgDark = Color.FromArgb(20, 22, 27);
         static readonly Color BgCard = Color.FromArgb(30, 34, 42);
+        static readonly Color BgTabIdle = Color.FromArgb(25, 28, 35);
         static readonly Color TextMain = Color.FromArgb(236, 239, 244);
         static readonly Color TextDim = Color.FromArgb(156, 164, 178);
         static readonly Color Accent = Color.FromArgb(240, 148, 46);
         static readonly Color BorderCol = Color.FromArgb(58, 64, 78);
+        static readonly Color OkCol = Color.FromArgb(95, 200, 120);
+        static readonly Color WarnCol = Color.FromArgb(235, 175, 75);
+        static readonly Color ErrCol = Color.FromArgb(225, 95, 95);
 
         readonly Store store = Store.Load();
-        readonly string binDir;
-        readonly string pmexRepo;
-        readonly string rootDir;
+        readonly string exeDir;
+        readonly string baseDir;
+        readonly string parentOfBase;
+        readonly string localAppData;
         readonly OptionDef[] options;
+
+        readonly Dictionary<string, Label> rowLabels = new Dictionary<string, Label>();
         readonly Dictionary<string, ComboBox> combos = new Dictionary<string, ComboBox>();
+
+        readonly Label badgeLabel;
+        readonly Button langBtn;
+
+        readonly Label gameLbl;
+        readonly TextBox gamePathBox;
+        readonly Button browseBtn;
+        readonly Label statusPmexLbl;
+        readonly Label statusDlssLbl;
+        readonly Label statusFsrLbl;
+        readonly Label statusTrLbl;
+        readonly Button getDlssBtn;
+        readonly Button getFsrBtn;
+
+        readonly Button tabGenBtn;
+        readonly Button tabAdvBtn;
+        readonly Panel tabGenBar;
+        readonly Panel tabAdvBar;
+        readonly Panel generalPanel;
+        readonly Panel advancedPanel;
+
         readonly Label hintLabel;
         readonly Label statusLabel;
+
+        readonly Button playBtn;
+        readonly Button savesBtn;
+        readonly Button logsBtn;
+        readonly Button scBtn;
+        readonly Button quitBtn;
+
+        bool isTr;
+        bool advSelected;
         bool suppressEvents;
+        bool sdkBusy;
+        string customStatusText;
+        OptionDef lastFocusedOpt;
 
         public MainForm(bool autoPlay)
         {
-            binDir = Path.GetDirectoryName(Application.ExecutablePath);
-            pmexRepo = Path.GetDirectoryName(binDir);
-            rootDir = Path.GetDirectoryName(pmexRepo);
+            string rawExeDir = Path.GetDirectoryName(Application.ExecutablePath);
+            if (string.IsNullOrEmpty(rawExeDir))
+                rawExeDir = AppDomain.CurrentDomain.BaseDirectory;
+            exeDir = rawExeDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+            DirectoryInfo exeParent = Directory.GetParent(exeDir);
+            if (string.Equals(Path.GetFileName(exeDir), "bin", StringComparison.OrdinalIgnoreCase) && exeParent != null)
+                baseDir = exeParent.FullName;
+            else
+                baseDir = exeDir;
+
+            DirectoryInfo baseParent = Directory.GetParent(baseDir);
+            parentOfBase = baseParent != null ? baseParent.FullName : null;
+            localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+
+            string savedLang = store.Get("lang", "");
+            if (string.IsNullOrEmpty(savedLang))
+            {
+                isTr = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName.Equals("tr", StringComparison.OrdinalIgnoreCase);
+            }
+            else
+            {
+                isTr = string.Equals(savedLang, "tr", StringComparison.OrdinalIgnoreCase);
+            }
 
             options = BuildOptions();
 
-            Text = "PMex Başlatıcı — Foxhound Görsel Paket + DLSS FrameGen + Tam Türkçe";
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -164,48 +274,170 @@ namespace PMexLauncher
             AutoScaleDimensions = new SizeF(96f, 96f);
             AutoScaleMode = AutoScaleMode.Dpi;
 
-            int padX = 24;
+            int padX = 20;
             int width = 660;
-            int y = 18;
 
+            // Header (y = 14..52)
             Label title = new Label();
             title.Text = "PMex";
-            title.Font = new Font("Segoe UI Semibold", 20f);
+            title.Font = new Font("Segoe UI Semibold", 19f);
             title.ForeColor = Accent;
             title.AutoSize = true;
-            title.Location = new Point(padX, y);
+            title.Location = new Point(padX, 12);
             Controls.Add(title);
 
-            Label badge = new Label();
-            badge.Text = "PMex SSRTGI  •  Foxhound Görsel Yama  •  DLSS FrameGen  •  Tam Türkçe";
-            badge.Font = new Font("Segoe UI", 9.5f);
-            badge.ForeColor = TextDim;
-            badge.AutoSize = true;
-            badge.Location = new Point(padX + 90, y + 11);
-            Controls.Add(badge);
+            badgeLabel = new Label();
+            badgeLabel.Font = new Font("Segoe UI", 9.25f);
+            badgeLabel.ForeColor = TextDim;
+            badgeLabel.AutoSize = true;
+            badgeLabel.Location = new Point(padX + 86, 22);
+            Controls.Add(badgeLabel);
 
-            y += 48;
+            langBtn = MakeButton("EN", false, 52, 26);
+            langBtn.Font = new Font("Segoe UI Semibold", 8.5f);
+            langBtn.Location = new Point(padX + width - 52, 16);
+            langBtn.Click += delegate
+            {
+                isTr = !isTr;
+                store.Set("lang", isTr ? "tr" : "en");
+                store.Save();
+                customStatusText = null;
+                ApplyLanguage();
+            };
+            Controls.Add(langBtn);
 
-            Panel sepTop = new Panel();
-            sepTop.BackColor = BorderCol;
-            sepTop.Location = new Point(padX, y);
-            sepTop.Size = new Size(width, 1);
-            Controls.Add(sepTop);
-            y += 14;
+            // Setup & SDK Card (y = 56..144)
+            Panel setupCard = new Panel();
+            setupCard.BackColor = BgCard;
+            setupCard.BorderStyle = BorderStyle.FixedSingle;
+            setupCard.Location = new Point(padX, 56);
+            setupCard.Size = new Size(width, 86);
+            Controls.Add(setupCard);
 
-            Font rowFont = new Font("Segoe UI", 9.5f);
-            int labelW = 195;
+            gameLbl = new Label();
+            gameLbl.Font = new Font("Segoe UI", 8.75f);
+            gameLbl.ForeColor = TextMain;
+            gameLbl.AutoSize = false;
+            gameLbl.Location = new Point(10, 12);
+            gameLbl.Size = new Size(122, 20);
+            setupCard.Controls.Add(gameLbl);
+
+            gamePathBox = new TextBox();
+            gamePathBox.ReadOnly = true;
+            gamePathBox.BackColor = BgDark;
+            gamePathBox.ForeColor = TextMain;
+            gamePathBox.BorderStyle = BorderStyle.FixedSingle;
+            gamePathBox.Font = new Font("Segoe UI", 8.75f);
+            gamePathBox.Location = new Point(136, 9);
+            gamePathBox.Size = new Size(418, 23);
+            setupCard.Controls.Add(gamePathBox);
+
+            browseBtn = MakeButton("Browse...", false, 90, 24);
+            browseBtn.Font = new Font("Segoe UI", 8.5f);
+            browseBtn.Location = new Point(560, 8);
+            browseBtn.Click += delegate { BrowseGameExe(); };
+            setupCard.Controls.Add(browseBtn);
+
+            Font stFont = new Font("Segoe UI Semibold", 8.5f);
+            statusPmexLbl = new Label();
+            statusPmexLbl.Font = stFont;
+            statusPmexLbl.AutoSize = false;
+            statusPmexLbl.Location = new Point(10, 48);
+            statusPmexLbl.Size = new Size(118, 20);
+            setupCard.Controls.Add(statusPmexLbl);
+
+            statusDlssLbl = new Label();
+            statusDlssLbl.Font = stFont;
+            statusDlssLbl.AutoSize = false;
+            statusDlssLbl.Location = new Point(132, 48);
+            statusDlssLbl.Size = new Size(106, 20);
+            setupCard.Controls.Add(statusDlssLbl);
+
+            statusFsrLbl = new Label();
+            statusFsrLbl.Font = stFont;
+            statusFsrLbl.AutoSize = false;
+            statusFsrLbl.Location = new Point(242, 48);
+            statusFsrLbl.Size = new Size(106, 20);
+            setupCard.Controls.Add(statusFsrLbl);
+
+            statusTrLbl = new Label();
+            statusTrLbl.Font = stFont;
+            statusTrLbl.AutoSize = false;
+            statusTrLbl.Location = new Point(352, 48);
+            statusTrLbl.Size = new Size(92, 20);
+            setupCard.Controls.Add(statusTrLbl);
+
+            getDlssBtn = MakeButton("Get DLSS", false, 98, 26);
+            getDlssBtn.Font = new Font("Segoe UI", 8.25f);
+            getDlssBtn.Location = new Point(448, 44);
+            getDlssBtn.Click += delegate { DownloadSdkAsync("dlss"); };
+            setupCard.Controls.Add(getDlssBtn);
+
+            getFsrBtn = MakeButton("Get FSR 3", false, 98, 26);
+            getFsrBtn.Font = new Font("Segoe UI", 8.25f);
+            getFsrBtn.Location = new Point(552, 44);
+            getFsrBtn.Click += delegate { DownloadSdkAsync("fsr"); };
+            setupCard.Controls.Add(getFsrBtn);
+
+            // Tab Strip (y = 152..184)
+            tabGenBtn = MakeTabButton(padX, 152, 160);
+            tabGenBtn.Click += delegate { SwitchTab(false); };
+            Controls.Add(tabGenBtn);
+
+            tabGenBar = new Panel();
+            tabGenBar.Location = new Point(padX, 181);
+            tabGenBar.Size = new Size(160, 2);
+            Controls.Add(tabGenBar);
+
+            tabAdvBtn = MakeTabButton(padX + 166, 152, 180);
+            tabAdvBtn.Click += delegate { SwitchTab(true); };
+            Controls.Add(tabAdvBtn);
+
+            tabAdvBar = new Panel();
+            tabAdvBar.Location = new Point(padX + 166, 181);
+            tabAdvBar.Size = new Size(180, 2);
+            Controls.Add(tabAdvBar);
+
+            Panel tabSep = new Panel();
+            tabSep.BackColor = BorderCol;
+            tabSep.Location = new Point(padX, 183);
+            tabSep.Size = new Size(width, 1);
+            Controls.Add(tabSep);
+
+            // Option Panels (y = 190..484)
+            generalPanel = new Panel();
+            generalPanel.BackColor = BgDark;
+            generalPanel.Location = new Point(padX, 190);
+            generalPanel.Size = new Size(width, 294);
+            Controls.Add(generalPanel);
+
+            advancedPanel = new Panel();
+            advancedPanel.BackColor = BgDark;
+            advancedPanel.Location = new Point(padX, 190);
+            advancedPanel.Size = new Size(width, 294);
+            advancedPanel.Visible = false;
+            Controls.Add(advancedPanel);
+
+            Font rowFont = new Font("Segoe UI", 9.25f);
+            int labelW = 210;
             int comboW = width - labelW;
+            int yGen = 2;
+            int yAdv = 2;
 
             foreach (OptionDef opt in options)
             {
+                Panel host = opt.Advanced ? advancedPanel : generalPanel;
+                int rowY = opt.Advanced ? yAdv : yGen;
+                int step = opt.Advanced ? 29 : 31;
+
                 Label lbl = new Label();
-                lbl.Text = opt.Label;
                 lbl.Font = rowFont;
                 lbl.ForeColor = TextMain;
-                lbl.AutoSize = true;
-                lbl.Location = new Point(padX, y + 5);
-                Controls.Add(lbl);
+                lbl.AutoSize = false;
+                lbl.Location = new Point(0, rowY + 4);
+                lbl.Size = new Size(labelW - 8, 22);
+                host.Controls.Add(lbl);
+                rowLabels[opt.Key] = lbl;
 
                 ComboBox cb = new ComboBox();
                 cb.DropDownStyle = ComboBoxStyle.DropDownList;
@@ -213,86 +445,93 @@ namespace PMexLauncher
                 cb.BackColor = BgCard;
                 cb.ForeColor = TextMain;
                 cb.Font = rowFont;
-                cb.Location = new Point(padX + labelW, y);
+                cb.Location = new Point(labelW, rowY);
                 cb.Width = comboW;
-                cb.Items.AddRange(opt.Names);
                 cb.Tag = opt;
                 cb.SelectedIndexChanged += OnOptionChanged;
                 cb.Enter += delegate(object s, EventArgs e)
                 {
                     OptionDef o = (OptionDef)((ComboBox)s).Tag;
-                    hintLabel.Text = o.Hint;
+                    lastFocusedOpt = o;
+                    hintLabel.Text = o.GetHint(isTr);
                 };
-                Controls.Add(cb);
+                host.Controls.Add(cb);
                 combos[opt.Key] = cb;
 
-                y += 33;
+                if (opt.Advanced) yAdv += step;
+                else yGen += step;
             }
 
-            y += 6;
+            // Hint Card (y = 490..538)
             Panel hintCard = new Panel();
             hintCard.BackColor = BgCard;
             hintCard.BorderStyle = BorderStyle.FixedSingle;
-            hintCard.Location = new Point(padX, y);
-            hintCard.Size = new Size(width, 54);
-
-            hintLabel = new Label();
-            hintLabel.Font = new Font("Segoe UI", 8.75f);
-            hintLabel.ForeColor = TextDim;
-            hintLabel.Location = new Point(10, 7);
-            hintLabel.Size = new Size(width - 20, 40);
-            hintLabel.Text = "Bir ayarın üzerine tıklayarak açıklamasını burada görebilirsiniz. Oyun içindeyken F1 tuşuyla da ayar menüsünü açabilirsiniz.";
-            hintCard.Controls.Add(hintLabel);
+            hintCard.Location = new Point(padX, 490);
+            hintCard.Size = new Size(width, 48);
             Controls.Add(hintCard);
 
-            y += 64;
+            hintLabel = new Label();
+            hintLabel.Font = new Font("Segoe UI", 8.5f);
+            hintLabel.ForeColor = TextDim;
+            hintLabel.Location = new Point(10, 5);
+            hintLabel.Size = new Size(width - 20, 38);
+            hintCard.Controls.Add(hintLabel);
+
+            // Status Bar (y = 544..564)
             statusLabel = new Label();
-            statusLabel.Font = new Font("Segoe UI", 9f);
+            statusLabel.Font = new Font("Segoe UI", 8.75f);
             statusLabel.ForeColor = Accent;
-            statusLabel.Location = new Point(padX, y);
-            statusLabel.Size = new Size(width, 22);
+            statusLabel.Location = new Point(padX, 544);
+            statusLabel.Size = new Size(width, 20);
             Controls.Add(statusLabel);
 
-            y += 26;
-            Button playBtn = MakeButton("OYUNU BAŞLAT", true, 210, 42);
-            playBtn.Location = new Point(padX, y);
+            // Action Bar (y = 570..612)
+            playBtn = MakeButton("LAUNCH GAME", true, 198, 40);
+            playBtn.Location = new Point(padX, 570);
             playBtn.Click += delegate { LaunchGame(); };
             Controls.Add(playBtn);
 
-            Button savesBtn = MakeButton("Kayıt Klasörü", false, 118, 36);
-            savesBtn.Location = new Point(padX + 222, y + 3);
+            savesBtn = MakeButton("Saves", false, 108, 36);
+            savesBtn.Location = new Point(padX + 208, 572);
             savesBtn.Click += delegate { OpenDir(CurrentDataDir()); };
             Controls.Add(savesBtn);
 
-            Button logsBtn = MakeButton("Loglar", false, 88, 36);
-            logsBtn.Location = new Point(padX + 348, y + 3);
+            logsBtn = MakeButton("Logs", false, 84, 36);
+            logsBtn.Location = new Point(padX + 324, 572);
             logsBtn.Click += delegate { OpenDir(Path.Combine(Store.HomeDir, "logs")); };
             Controls.Add(logsBtn);
 
-            Button scBtn = MakeButton("Masaüstü Kısayolu", false, 142, 36);
-            scBtn.Location = new Point(padX + 444, y + 3);
+            scBtn = MakeButton("Desktop Shortcut", false, 150, 36);
+            scBtn.Location = new Point(padX + 416, 572);
             scBtn.Click += delegate
             {
-                statusLabel.Text = CreateDesktopShortcut()
-                    ? "Masaüstüne 'PMex' kısayolu oluşturuldu."
-                    : "Kısayol oluşturulamadı.";
+                customStatusText = CreateDesktopShortcut()
+                    ? T("Masaüstüne 'PMex' kısayolu oluşturuldu.", "Desktop shortcut 'PMex' created.")
+                    : T("Kısayol oluşturulamadı.", "Could not create desktop shortcut.");
+                UpdateStatusLine();
             };
             Controls.Add(scBtn);
 
-            Button quitBtn = MakeButton("Kapat", false, 66, 36);
-            quitBtn.Location = new Point(padX + 594, y + 3);
+            quitBtn = MakeButton("Close", false, 86, 36);
+            quitBtn.Location = new Point(padX + 574, 572);
             quitBtn.Click += delegate { Close(); };
             Controls.Add(quitBtn);
 
-            ClientSize = new Size(width + padX * 2, y + 60);
+            ClientSize = new Size(width + padX * 2, 626);
             AcceptButton = playBtn;
 
-            LoadSelections();
+            ApplyLanguage();
+            SwitchTab(false);
 
             if (autoPlay)
             {
                 Shown += delegate { LaunchGame(); };
             }
+        }
+
+        string T(string trText, string enText)
+        {
+            return isTr ? trText : enText;
         }
 
         static Button MakeButton(string text, bool primary, int w, int h)
@@ -304,171 +543,712 @@ namespace PMexLauncher
             b.FlatAppearance.BorderColor = primary ? Accent : BorderCol;
             b.BackColor = primary ? Accent : BgCard;
             b.ForeColor = primary ? Color.FromArgb(18, 20, 24) : TextMain;
-            b.Font = primary ? new Font("Segoe UI Semibold", 10.5f) : new Font("Segoe UI", 9f);
+            b.Font = primary ? new Font("Segoe UI Semibold", 10f) : new Font("Segoe UI", 8.75f);
             b.Cursor = Cursors.Hand;
             return b;
+        }
+
+        static Button MakeTabButton(int x, int y, int w)
+        {
+            Button b = new Button();
+            b.Location = new Point(x, y);
+            b.Size = new Size(w, 28);
+            b.FlatStyle = FlatStyle.Flat;
+            b.FlatAppearance.BorderSize = 0;
+            b.Font = new Font("Segoe UI Semibold", 9.25f);
+            b.Cursor = Cursors.Hand;
+            return b;
+        }
+
+        void SwitchTab(bool advanced)
+        {
+            advSelected = advanced;
+            generalPanel.Visible = !advanced;
+            advancedPanel.Visible = advanced;
+
+            tabGenBtn.BackColor = advanced ? BgTabIdle : BgCard;
+            tabGenBtn.ForeColor = advanced ? TextDim : TextMain;
+            tabGenBar.BackColor = advanced ? BgDark : Accent;
+
+            tabAdvBtn.BackColor = advanced ? BgCard : BgTabIdle;
+            tabAdvBtn.ForeColor = advanced ? TextMain : TextDim;
+            tabAdvBar.BackColor = advanced ? Accent : BgDark;
+        }
+
+        void ApplyLanguage()
+        {
+            Text = T("PMex Başlatıcı — Taşınabilir Xbox Series X|S Başlatıcısı", "PMex Launcher — Portable Xbox Series X|S Runner");
+            badgeLabel.Text = T("SSRTGI  •  DLSS / FSR FrameGen  •  Tam Türkçe  •  Otomatik Donanım Ölçekleme", "SSRTGI  •  DLSS / FSR FrameGen  •  Full Localization  •  Auto Hardware Scaling");
+            langBtn.Text = isTr ? "EN" : "TR";
+
+            gameLbl.Text = T("Oyun Dosyası (.exe):", "Game Executable:");
+            browseBtn.Text = T("Gözat...", "Browse...");
+            getDlssBtn.Text = T("DLSS İndir", "Get DLSS");
+            getFsrBtn.Text = T("FSR 3 İndir", "Get FSR 3");
+
+            tabGenBtn.Text = T("Genel Ayarlar", "General");
+            tabAdvBtn.Text = T("Gelişmiş / Bellek", "Advanced / Memory");
+
+            playBtn.Text = T("OYUNU BAŞLAT", "LAUNCH GAME");
+            savesBtn.Text = T("Kayıt Klasörü", "Saves");
+            logsBtn.Text = T("Loglar", "Logs");
+            scBtn.Text = T("Masaüstü Kısayolu", "Desktop Shortcut");
+            quitBtn.Text = T("Kapat", "Close");
+
+            suppressEvents = true;
+            foreach (OptionDef opt in options)
+            {
+                rowLabels[opt.Key].Text = opt.GetLabel(isTr);
+                ComboBox cb = combos[opt.Key];
+                string currentVal = store.Get(opt.Key, opt.DefaultVal);
+                cb.Items.Clear();
+                cb.Items.AddRange(opt.GetNames(isTr));
+                int idx = Array.IndexOf(opt.Values, currentVal);
+                cb.SelectedIndex = idx >= 0 ? idx : Array.IndexOf(opt.Values, opt.DefaultVal);
+            }
+            UpdateDependentStates();
+            suppressEvents = false;
+
+            hintLabel.Text = lastFocusedOpt != null
+                ? lastFocusedOpt.GetHint(isTr)
+                : T(
+                    "Bir ayarın üzerine tıklayarak açıklamasını görebilirsiniz. Oyun içinde F1 tuşuyla da ayar menüsünü açabilirsiniz.",
+                    "Select any setting to view its description. Press F1 in-game to open the live settings overlay."
+                );
+
+            RefreshSetupStatus();
+            UpdateStatusLine();
+        }
+
+        string FindPmexExe()
+        {
+            string[] candidates = new string[]
+            {
+                Path.Combine(exeDir, "PMex.exe"),
+                Path.Combine(exeDir, "victory.exe"),
+                Path.Combine(baseDir, "bin", "PMex.exe"),
+                Path.Combine(baseDir, "bin", "victory.exe")
+            };
+            foreach (string c in candidates)
+            {
+                if (File.Exists(c)) return c;
+            }
+            return null;
+        }
+
+        string FindConfigToml()
+        {
+            string[] candidates = new string[]
+            {
+                Path.Combine(baseDir, "victory.toml"),
+                Path.Combine(exeDir, "victory.toml")
+            };
+            foreach (string c in candidates)
+            {
+                if (File.Exists(c)) return c;
+            }
+            return null;
+        }
+
+        static string ReadGameDirFromToml(string tomlPath)
+        {
+            try
+            {
+                foreach (string raw in File.ReadAllLines(tomlPath, Encoding.UTF8))
+                {
+                    string line = raw.Trim();
+                    if (line.StartsWith("#")) continue;
+                    Match m = Regex.Match(line, "^game_dir\\s*=\\s*['\"]([^'\"]+)['\"]");
+                    if (m.Success) return m.Groups[1].Value.Trim();
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        string FindGameExe()
+        {
+            string saved = store.Get("game_exe", "");
+            if (!string.IsNullOrEmpty(saved) && File.Exists(saved)) return saved;
+
+            string toml = FindConfigToml();
+            if (toml != null)
+            {
+                string gdir = ReadGameDirFromToml(toml);
+                if (!string.IsNullOrEmpty(gdir))
+                {
+                    string cToml = Path.Combine(gdir, "game_scarlett_master.exe");
+                    if (File.Exists(cToml)) return cToml;
+                }
+            }
+
+            string cLocal = Path.Combine(baseDir, "game", "game_scarlett_master.exe");
+            if (File.Exists(cLocal)) return cLocal;
+
+            if (parentOfBase != null)
+            {
+                string cParent = Path.Combine(parentOfBase, "game", "game_scarlett_master.exe");
+                if (File.Exists(cParent)) return cParent;
+            }
+            return null;
+        }
+
+        string FindStreamlineDir()
+        {
+            string[] candidates = new string[]
+            {
+                Path.Combine(exeDir, "nvidia-sdk", "Streamline", "bin", "x64"),
+                Path.Combine(baseDir, "nvidia-sdk", "Streamline", "bin", "x64"),
+                Path.Combine(Store.HomeDir, "nvidia-sdk", "Streamline", "bin", "x64"),
+                Path.Combine(localAppData, "victory", "nvidia-sdk", "Streamline", "bin", "x64")
+            };
+            foreach (string d in candidates)
+            {
+                if (File.Exists(Path.Combine(d, "sl.interposer.dll"))) return d;
+            }
+            return null;
+        }
+
+        string FindFsrDir()
+        {
+            string[] candidates = new string[]
+            {
+                Path.Combine(exeDir, "amd-sdk", "FidelityFX", "bin"),
+                Path.Combine(baseDir, "amd-sdk", "FidelityFX", "bin"),
+                Path.Combine(Store.HomeDir, "fidelityfx"),
+                Path.Combine(localAppData, "victory", "fidelityfx")
+            };
+            foreach (string d in candidates)
+            {
+                if (File.Exists(Path.Combine(d, "amd_fidelityfx_framegeneration_dx12.dll"))) return d;
+            }
+            return null;
+        }
+
+        string FindTurkishPack()
+        {
+            string[] candidates = new string[]
+            {
+                Path.Combine(exeDir, "turkish-pack", "overrides.pack"),
+                Path.Combine(baseDir, "turkish-pack", "overrides.pack"),
+                Path.Combine(Store.HomeDir, "turkish-pack", "overrides.pack"),
+                Path.Combine(localAppData, "victory", "turkish-pack", "overrides.pack")
+            };
+            foreach (string f in candidates)
+            {
+                if (File.Exists(f)) return f;
+            }
+            return null;
+        }
+
+        void RefreshSetupStatus()
+        {
+            string gameExe = FindGameExe();
+            if (gameExe != null)
+            {
+                gamePathBox.Text = gameExe;
+                gamePathBox.ForeColor = TextMain;
+            }
+            else
+            {
+                gamePathBox.Text = T(
+                    "Bulunamadı — 'Gözat...' ile game_scarlett_master.exe dosyasını seçin",
+                    "Not found — click 'Browse...' to select game_scarlett_master.exe"
+                );
+                gamePathBox.ForeColor = WarnCol;
+            }
+
+            bool hasPmex = FindPmexExe() != null;
+            bool hasDlss = FindStreamlineDir() != null;
+            bool hasFsr = FindFsrDir() != null;
+            bool hasTr = FindTurkishPack() != null;
+
+            statusPmexLbl.Text = hasPmex ? "PMex.exe: OK" : T("PMex.exe: Eksik", "PMex.exe: Missing");
+            statusPmexLbl.ForeColor = hasPmex ? OkCol : ErrCol;
+
+            statusDlssLbl.Text = hasDlss ? "DLSS: OK" : T("DLSS: Yok", "DLSS: Missing");
+            statusDlssLbl.ForeColor = hasDlss ? OkCol : WarnCol;
+
+            statusFsrLbl.Text = hasFsr ? "FSR 3: OK" : T("FSR 3: Yok", "FSR 3: Missing");
+            statusFsrLbl.ForeColor = hasFsr ? OkCol : TextDim;
+
+            statusTrLbl.Text = hasTr ? T("TR Paket: OK", "TR Pack: OK") : T("TR Paket: Yok", "TR Pack: None");
+            statusTrLbl.ForeColor = hasTr ? OkCol : TextDim;
+
+            getDlssBtn.Enabled = !sdkBusy;
+            getFsrBtn.Enabled = !sdkBusy;
+        }
+
+        bool BrowseGameExe()
+        {
+            using (OpenFileDialog dlg = new OpenFileDialog())
+            {
+                dlg.Title = T("game_scarlett_master.exe dosyasını seçin", "Select game_scarlett_master.exe");
+                dlg.Filter = "Xbox Series Game (game_scarlett_master.exe)|game_scarlett_master.exe|Executable (*.exe)|*.exe";
+                string cur = FindGameExe();
+                if (cur != null)
+                {
+                    dlg.InitialDirectory = Path.GetDirectoryName(cur);
+                    dlg.FileName = Path.GetFileName(cur);
+                }
+                if (dlg.ShowDialog(this) == DialogResult.OK && File.Exists(dlg.FileName))
+                {
+                    store.Set("game_exe", dlg.FileName);
+                    store.Save();
+                    customStatusText = T("Oyun yolu kaydedildi.", "Game executable path saved.");
+                    RefreshSetupStatus();
+                    UpdateStatusLine();
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        void DownloadSdkAsync(string kind)
+        {
+            if (sdkBusy) return;
+            string pmexExe = FindPmexExe();
+            string scriptName = kind == "dlss" ? "get-nvidia-sdks.ps1" : "get-amd-fsr.ps1";
+            string scriptPath = Path.Combine(baseDir, "scripts", scriptName);
+            if (!File.Exists(scriptPath)) scriptPath = Path.Combine(exeDir, "scripts", scriptName);
+
+            if (pmexExe == null && !File.Exists(scriptPath))
+            {
+                MessageBox.Show(
+                    this,
+                    T("İndirme için PMex.exe veya scripts\\" + scriptName + " bulunamadı.", "Neither PMex.exe nor scripts\\" + scriptName + " was found."),
+                    "PMex",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error
+                );
+                return;
+            }
+
+            sdkBusy = true;
+            RefreshSetupStatus();
+            customStatusText = kind == "dlss"
+                ? T("NVIDIA DLSS SDK indiriliyor (açılan konsol penceresini bekleyin)...", "Downloading NVIDIA DLSS SDK (please wait for the console window)...")
+                : T("AMD FSR 3 SDK indiriliyor (açılan konsol penceresini bekleyin)...", "Downloading AMD FSR 3 SDK (please wait for the console window)...");
+            UpdateStatusLine();
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                bool ok = false;
+                string err = null;
+                try
+                {
+                    ProcessStartInfo psi;
+                    if (pmexExe != null)
+                    {
+                        psi = new ProcessStartInfo(pmexExe, kind == "dlss" ? "get-dlss" : "get-fsr");
+                        psi.EnvironmentVariables["VICTORY_HOME"] = Store.HomeDir;
+                        psi.WorkingDirectory = baseDir;
+                    }
+                    else
+                    {
+                        string dest = kind == "dlss"
+                            ? Path.Combine(exeDir, "nvidia-sdk")
+                            : Path.Combine(exeDir, "amd-sdk", "FidelityFX", "bin");
+                        psi = new ProcessStartInfo(
+                            "powershell.exe",
+                            "-NoProfile -ExecutionPolicy Bypass -File \"" + scriptPath + "\" -To \"" + dest + "\""
+                        );
+                        psi.WorkingDirectory = baseDir;
+                    }
+                    psi.UseShellExecute = false;
+                    using (Process p = Process.Start(psi))
+                    {
+                        if (p != null)
+                        {
+                            p.WaitForExit();
+                            ok = p.ExitCode == 0;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    err = ex.Message;
+                }
+
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        sdkBusy = false;
+                        if (err != null)
+                            customStatusText = T("SDK indirme hatası: ", "SDK download error: ") + err;
+                        else if (ok)
+                            customStatusText = kind == "dlss"
+                                ? T("NVIDIA DLSS SDK indirildi ve hazır.", "NVIDIA DLSS SDK downloaded and ready.")
+                                : T("AMD FSR 3 SDK indirildi ve hazır.", "AMD FSR 3 SDK downloaded and ready.");
+                        else
+                            customStatusText = T("SDK indirme tamamlanamadı (konsol çıktısını kontrol edin).", "SDK download did not complete (check console output).");
+                        RefreshSetupStatus();
+                        UpdateStatusLine();
+                    });
+                }
+                catch { }
+            });
+        }
+
+        static int Clamp(int v, int min, int max)
+        {
+            if (v < min) return min;
+            if (v > max) return max;
+            return v;
+        }
+
+        static int[] ResolveThreads(string mode)
+        {
+            if (mode == "low") return new int[] { 4, 4, 3, 2 };
+            if (mode == "medium") return new int[] { 8, 6, 5, 4 };
+            if (mode == "high") return new int[] { 12, 10, 8, 6 };
+
+            int cpus = Math.Max(4, Environment.ProcessorCount);
+            int thin = Clamp(cpus / 2, 2, 12);
+            int wide = Clamp((cpus * 5) / 12, 2, 10);
+            int under = Clamp(cpus / 3, 2, 8);
+            int land = Clamp(cpus / 4, 2, 6);
+            return new int[] { thin, wide, under, land };
+        }
+
+        void UpdateStatusLine()
+        {
+            if (!string.IsNullOrEmpty(customStatusText))
+            {
+                statusLabel.Text = customStatusText;
+                return;
+            }
+            string mode = SelectedVal("cpu_threads");
+            int[] th = ResolveThreads(mode);
+            int cpus = Environment.ProcessorCount;
+            statusLabel.Text = isTr
+                ? string.Format("CPU: {0} mantıksal çekirdek ({1}: thin={2}, wide={3}, under={4}, land={5})", cpus, mode, th[0], th[1], th[2], th[3])
+                : string.Format("CPU: {0} logical threads ({1}: thin={2}, wide={3}, under={4}, land={5})", cpus, mode, th[0], th[1], th[2], th[3]);
         }
 
         static OptionDef[] BuildOptions()
         {
             return new OptionDef[]
             {
+                // General tab
                 new OptionDef(
-                    "resolution", "Çözünürlük ve Konsol Profili", "1440",
+                    "resolution", "Çözünürlük ve Konsol Profili", "Resolution & Console Profile", "1080to1440",
                     new string[] { "1440", "1080to1440", "4k", "series-s" },
                     new string[] {
-                        "2560x1440 — Series X Profili (Önerilen, Native 1440p)",
-                        "1920x1080 -> 1440p — Series X Profili (Daha Yüksek FPS)",
-                        "3840x2160 (4K) — Series X Profili",
-                        "1920x1080 — Series S Profili (En Düşük VRAM Tüketimi)"
+                        "2560x1440 — Series X Profili (Native 1440p — 12+ GB VRAM)",
+                        "1920x1080 -> 1440p — Series X Profili (Önerilen Dengeli)",
+                        "3840x2160 (4K) — Series X Profili (Yüksek VRAM)",
+                        "1920x1080 — Series S Profili (8 GB VRAM ve Yüksek FPS)"
                     },
-                    "Oyunun çalışacağı konsol profili ve çıktı çözünürlüğü. RTX 4070 SUPER için en ideal görsel/performans dengesi 2560x1440 Series X profilidir."
+                    new string[] {
+                        "2560x1440 — Series X Profile (Native 1440p — 12+ GB VRAM)",
+                        "1920x1080 -> 1440p — Series X Profile (Recommended Balance)",
+                        "3840x2160 (4K) — Series X Profile (High VRAM)",
+                        "1920x1080 — Series S Profile (8 GB VRAM & Highest FPS)"
+                    },
+                    "8 GB ekran kartları için Series S, 10-12 GB kartlar için Series X (1080p->1440p), daha yüksek akıcılık için 1080p önerilir.",
+                    "Recommended: Series S for 8 GB GPUs, Series X (1080p->1440p) for 10-12 GB GPUs, or Native 1440p for 12+ GB GPUs.",
+                    false
                 ),
                 new OptionDef(
-                    "dlss", "DLSS Süper Çözünürlük", "quality",
+                    "dlss", "DLSS Süper Çözünürlük", "NVIDIA DLSS Super Resolution", "quality",
                     new string[] { "quality", "balanced", "performance", "dlaa", "off" },
                     new string[] {
                         "Kalite — Quality (%67 İç Çözünürlük, Önerilen)",
                         "Dengeli — Balanced (%58 İç Çözünürlük)",
                         "Performans — Performance (%50 İç Çözünürlük)",
-                        "DLAA (%100 Tam Çözünürlük Keskinleştirme)",
-                        "Kapalı (Oyunun Kendi FidelityFX Ölçeklemesi)"
+                        "DLAA (%100 Doğal Çözünürlük Keskinleştirme)",
+                        "Kapalı (Oyunun Dahili Ölçeklemesi — AMD/Intel GPU)"
                     },
-                    "Oyunun dahili ölçekleyicisi yerine NVIDIA DLSS kullanır. Kare Üretimi (Frame Generation) için DLSS açık olmalıdır."
+                    new string[] {
+                        "Quality (%67 Internal Scale, Recommended)",
+                        "Balanced (%58 Internal Scale)",
+                        "Performance (%50 Internal Scale)",
+                        "DLAA (100% Native Anti-Aliasing)",
+                        "Off (Title Built-in Upscaler — AMD/Intel GPUs)"
+                    },
+                    "RTX kartlarda NVIDIA DLSS kullanır. RTX dışı kartlarda 'Kapalı' seçin (Kare Üretimi için DLSS SDK gereklidir).",
+                    "Uses NVIDIA DLSS on RTX GPUs. Select Off on AMD/Intel GPUs. DLSS SDK is required for Frame Generation.",
+                    false
                 ),
                 new OptionDef(
-                    "framegen", "Kare Üretimi (Frame Gen)", "dlss2x",
+                    "framegen", "Kare Üretimi (Frame Gen)", "Frame Generation", "dlss2x",
                     new string[] { "dlss2x", "fsr2x", "off" },
                     new string[] {
-                        "Açık — 2x NVIDIA DLSS Frame Generation (Önerilen)",
-                        "Açık — 2x AMD FSR 3 Frame Generation",
+                        "Açık — 2x NVIDIA DLSS FrameGen (RTX 40/50)",
+                        "Açık — 2x AMD FSR 3 FrameGen (RTX 20/30 ve Diğerleri)",
                         "Kapalı"
                     },
-                    "Render edilen her karenin arasına yapay zekâ ile ek kare üretip akıcılığı ikiye katlar. Tam ekran modunda en kararlı performansı verir."
+                    new string[] {
+                        "On — 2x NVIDIA DLSS FrameGen (RTX 40/50)",
+                        "On — 2x AMD FSR 3 FrameGen (RTX 20/30 & Others)",
+                        "Off"
+                    },
+                    "Her karenin arasına ek kare üretir. RTX 40/50 için DLSS, RTX 20/30 için FSR 3 seçin; tam ekranda en kararlı sonucu verir.",
+                    "Generates interpolated frames to double smoothness. Use DLSS on RTX 40/50 or FSR 3 on RTX 20/30. Requires Fullscreen for best stability.",
+                    false
                 ),
                 new OptionDef(
-                    "display", "Ekran Modu", "fullscreen",
+                    "display", "Ekran Modu", "Display Mode", "fullscreen",
                     new string[] { "fullscreen", "windowed" },
                     new string[] {
-                        "Tam Ekran (Çerçevesiz — FrameGen İçin Önerilen)",
-                        "Pencereli (Pencere Başlığında Ayrıntılı Sayaç Yazar)"
+                        "Tam Ekran (Çerçevesiz — Önerilen)",
+                        "Pencereli (Başlıkta Performans Sayacı)"
                     },
-                    "Dikkat: Pencereli modda Windows masaüstü birleştiricisi (DWM) DLSS Frame Generation'ı zaman zaman devre dışı bırakabilir. Tam ekran önerilir."
+                    new string[] {
+                        "Fullscreen (Borderless — Recommended)",
+                        "Windowed (Shows Telemetry in Title Bar)"
+                    },
+                    "Pencereli modda Windows DWM zaman zaman DLSS FrameGen'i devre dışı bırakabilir. Normal oynanış için Tam Ekran önerilir.",
+                    "Windows DWM may disable DLSS Frame Generation in windowed mode. Fullscreen is recommended.",
+                    false
                 ),
                 new OptionDef(
-                    "fps", "Hedef Kare Hızı (FPS)", "60",
+                    "fps", "Hedef Kare Hızı (FPS)", "Target Base FPS", "60",
                     new string[] { "30", "40", "60", "1000" },
                     new string[] {
-                        "30 FPS (Oyunun Orijinal Simülasyon Hızı — En Kararlı Işık)",
-                        "40 FPS (Akıcı Simülasyon + 80 FPS'e Kadar FrameGen)",
-                        "60 FPS (Önerilen — Yüksek Akıcılık ve Dengeli Zamanlama)",
+                        "30 FPS (Orijinal Simülasyon — En Temiz Işık)",
+                        "40 FPS (Dengeli Simülasyon + 80 FPS FrameGen)",
+                        "60 FPS (Önerilen — Yüksek Akıcılık)",
                         "Sınırsız (1000 FPS — Kilitsiz)"
                     },
-                    "Oyunun hedeflediği kare hızı. 30 veya 60 FPS seçildiğinde zamansal ışık/gölge propları çok daha temiz çalışır, üstüne 2x FrameGen eklenir."
+                    new string[] {
+                        "30 FPS (Console Simulation Pace — Cleanest Lighting)",
+                        "40 FPS (Balanced Simulation + Up to 80 FPS FrameGen)",
+                        "60 FPS (Recommended — Smooth Base Target)",
+                        "Unlocked (1000 FPS — Uncapped)"
+                    },
+                    "Temel kare hızını sınırlar (2x FrameGen bunun üzerine eklenir).",
+                    "Sets the base simulation frame rate target (2x FrameGen doubles on top of this).",
+                    false
                 ),
                 new OptionDef(
-                    "fps_line", "Sol Üst FPS Göstergesi", "1",
+                    "fps_line", "Sol Üst FPS Göstergesi", "Top-Left FPS Overlay", "1",
                     new string[] { "1", "0" },
-                    new string[] {
-                        "Açık (Sol Üst Köşede Canlı FPS Satırı)",
-                        "Kapalı"
-                    },
-                    "Tam ekranda sol üst köşede canlı kare hızını (FrameGen dahil) gösterir. Oyun içinde F1 menüsünden de anlık açıp kapatabilirsiniz."
+                    new string[] { "Açık (Canlı FPS Satırı)", "Kapalı" },
+                    new string[] { "On (Live FPS Counter)", "Off" },
+                    "Tam ekranda sol üstte gerçek ve FrameGen dahil FPS bilgisini gösterir. F1 ile de değiştirilebilir.",
+                    "Shows live base & generated FPS in the top-left corner. Can also be toggled with F1.",
+                    false
                 ),
                 new OptionDef(
-                    "textures", "Doku ve Renk Kalitesi", "sharp",
-                    new string[] { "sharp", "ondemand" },
-                    new string[] {
-                        "Maksimum Keskinlik — Foxhound THIN_BAKE=2 + RAM Koruması (Önerilen)",
-                        "İhtiyaca Göre Yükle (Daha Az VRAM Kullanır)"
-                    },
-                    "Foxhound 0.2.0-pre.5 yaması: kıyafet/cilt renk fırınlamasını düzeltir ve 12 GB VRAM dolsa bile dokuları bulanıklaştırmadan tam keskinlikte tutar."
-                ),
-                new OptionDef(
-                    "rtgi", "PMex RTGI (Işın İzlemeli GI)", "1",
+                    "rtgi", "PMex RTGI (Işın İzlemeli GI)", "PMex RTGI (Screen-Space GI)", "1",
                     new string[] { "2", "1", "0" },
                     new string[] {
-                        "Ultra — 12 Yönlü Derin Işın Yürütme + Güçlü Renk Sıçraması",
-                        "Yüksek — 6 Yönlü GTAO + Işın Yürütmeli Dolaylı Işık (Önerilen)",
-                        "Kapalı — Standart Küresel Aydınlatma Tahmini"
+                        "Ultra — 12 Yönlü Işın + Güçlü Renk Sıçraması",
+                        "Yüksek — 6 Yönlü GTAO + Işın Yürütmeli GI (Önerilen)",
+                        "Kapalı — Standart Aydınlatma"
                     },
-                    "Yerel D3D12 SSRTGI: ekran-uzayı ışın yürütme (HBIL + GTAO), yüzeylerden renk sıçraması (color bleeding) ve yansıma ışınları. Oyun içinde F1 menüsünden anlık (LIVE) değiştirilebilir!"
+                    new string[] {
+                        "Ultra — 12-Dir Ray March + Strong Color Bleeding",
+                        "High — 6-Dir GTAO + Ray-Marched GI (Recommended)",
+                        "Off — Standard Lighting"
+                    },
+                    "Yerel D3D12 SSRTGI aydınlatması. Oyun içinde F1 menüsünden anlık (yeniden başlatmadan) değiştirilebilir.",
+                    "Native D3D12 SSRTGI pass (HBIL + GTAO + color bleeding). Toggleable live via F1 in-game.",
+                    false
                 ),
                 new OptionDef(
-                    "ambient", "Karanlık Alan Aydınlatması", "0.8",
-                    new string[] { "0.6", "0.8", "1.0", "1.3", "1.6" },
+                    "ambient", "Karanlık Alan Aydınlatması", "Dark Area Ambient Light", "0.8",
+                    new string[] { "0", "0.6", "0.8", "1.0", "1.3", "1.6" },
                     new string[] {
-                        "Daha Koyu Gölgeler (0.6)",
-                        "Doğal Referans Aydınlatma (0.8 — Önerilen)",
-                        "Biraz Daha Aydınlık İç Mekânlar (1.0)",
+                        "Kapalı (0 — En Koyu Gölgeler)",
+                        "Koyu Gölgeler (0.6)",
+                        "Doğal Denge (0.8 — Önerilen)",
+                        "Orta Aydınlık (1.0)",
                         "Aydınlık (1.3)",
                         "En Parlak (1.6)"
                     },
-                    "Işın izleme (Ray Tracing) kapalıyken iç mekân ve gölgelerdeki dolaylı ışık şiddetini belirler."
+                    new string[] {
+                        "Off (0 — Deepest Shadows)",
+                        "Darker Interiors (0.6)",
+                        "Natural Balance (0.8 — Recommended)",
+                        "Slightly Brighter (1.0)",
+                        "Bright (1.3)",
+                        "Brightest (1.6)"
+                    },
+                    "Konsol RT kapalıyken iç mekânlardaki dolaylı aydınlatma seviyesini ayarlar.",
+                    "Adjusts indirect fill light in shadowed interiors when console BVH RT is off.",
+                    false
                 ),
                 new OptionDef(
-                    "vram", "VRAM Bellek Limiti", "auto",
+                    "profile", "Oyun Kayıt Profili (Save)", "Save Profile", "1",
+                    new string[] { "1", "2", "3", "4" },
+                    new string[] {
+                        "Profil 1 — Ana Kayıtlarım (Otomatik Yedekli)",
+                        "Profil 2 — Bağımsız Kayıt 2",
+                        "Profil 3 — Bağımsız Kayıt 3",
+                        "Profil 4 — Bağımsız Kayıt 4"
+                    },
+                    new string[] {
+                        "Profile 1 — Main Saves (Auto-Backed Up)",
+                        "Profile 2 — Isolated Save Slot 2",
+                        "Profile 3 — Isolated Save Slot 3",
+                        "Profile 4 — Isolated Save Slot 4"
+                    },
+                    "Her profil kendi kayıt klasörünü kullanır ve başlatmadan önce otomatik yedek alır.",
+                    "Each profile uses an independent save directory with automatic pre-launch backup.",
+                    false
+                ),
+
+                // Advanced tab
+                new OptionDef(
+                    "textures", "Doku Akış Kalitesi", "Texture Streaming Quality", "ondemand",
+                    new string[] { "ondemand", "sharp" },
+                    new string[] {
+                        "İhtiyaca Göre Yükle — Az RAM/VRAM (Önerilen)",
+                        "Tam Mip Zinciri — THIN_BAKE=2 (Yüksek VRAM)"
+                    },
+                    new string[] {
+                        "On-Demand Mips — Lower RAM/VRAM (Recommended)",
+                        "Full Mip Chain — THIN_BAKE=2 (High VRAM)"
+                    },
+                    "İhtiyaca göre yükleme birkaç GB RAM/VRAM tasarrufu sağlar. 16+ GB VRAM'li kartlarda Tam Mip denenebilir.",
+                    "On-demand texture mip streaming saves multiple GBs of RAM/VRAM; try Full Mip Chain only on 16+ GB GPUs.",
+                    true
+                ),
+                new OptionDef(
+                    "bvh_rt", "Konsol Ray Tracing (BVH)", "Console Ray Tracing (BVH)", "0",
+                    new string[] { "0", "ram", "512", "1024", "2048", "4096" },
+                    new string[] {
+                        "Kapalı — PMex SSRTGI (Önerilen)",
+                        "Sadece RAM — 0 MB VRAM (Yavaş)",
+                        "Düşük — 512 MB VRAM + RAM Taşma",
+                        "Orta — 1 GB VRAM + RAM Taşma",
+                        "Yüksek — 2 GB VRAM + RAM Taşma",
+                        "Maksimum — 4 GB VRAM (Çok Ağır)"
+                    },
+                    new string[] {
+                        "Off — Use PMex SSRTGI (Recommended)",
+                        "RAM Only — 0 MB VRAM (Slow)",
+                        "Low — 512 MB VRAM + RAM Spill",
+                        "Medium — 1 GB VRAM + RAM Spill",
+                        "High — 2 GB VRAM + RAM Spill",
+                        "Max — 4 GB VRAM (Heavy)"
+                    },
+                    "Konsol BVH ışın izlemeyi açar; açıkken SSRTGI devre dışı kalır. Çoğu sistemde Kapalı + PMex SSRTGI önerilir.",
+                    "Enables console BVH acceleration structures (disables SSRTGI). Off + SSRTGI is recommended for most GPUs.",
+                    true
+                ),
+                new OptionDef(
+                    "vram", "VRAM Bellek Limiti", "VRAM Budget Override", "auto",
                     new string[] { "auto", "8", "10", "12", "16" },
                     new string[] {
-                        "Otomatik (Windows'un Bildirdiği Ekran Kartı Belleği)",
+                        "Otomatik (Ekran Kartı Bütçesi — Önerilen)",
                         "8 GB Sınırı",
                         "10 GB Sınırı",
                         "12 GB Sınırı",
                         "16 GB Sınırı"
                     },
-                    "Arka planda başka ağır uygulamalar açıksa VRAM sınırını düşürebilirsiniz; normal kullanımda Otomatik önerilir."
+                    new string[] {
+                        "Auto (Windows DXGI GPU Budget — Recommended)",
+                        "Cap at 8 GB",
+                        "Cap at 10 GB",
+                        "Cap at 12 GB",
+                        "Cap at 16 GB"
+                    },
+                    "Arka planda başka ağır GPU uygulamaları varsa VRAM limitini düşürebilirsiniz.",
+                    "Lower the VRAM budget manually if heavy background GPU apps share memory.",
+                    true
                 ),
                 new OptionDef(
-                    "turkish", "Türkçe Dil Paketi", "1",
+                    "cpu_threads", "CPU İş Parçacığı (Thread) Profili", "CPU Worker Threads", "auto",
+                    new string[] { "auto", "low", "medium", "high" },
+                    new string[] {
+                        "Otomatik — İşlemci Çekirdek Sayısına Göre (Önerilen)",
+                        "Düşük (4-6 Çekirdekli CPU: 4/4/3/2)",
+                        "Orta (8 Çekirdek / 16 Thread: 8/6/5/4)",
+                        "Yüksek (12+ Çekirdek / 24 Thread: 12/10/8/6)"
+                    },
+                    new string[] {
+                        "Auto — Scaled to Your CPU (Recommended)",
+                        "Low (4-6 Core CPUs: 4/4/3/2)",
+                        "Medium (8-Core / 16-Thread: 8/6/5/4)",
+                        "High (12+ Core / 24-Thread: 12/10/8/6)"
+                    },
+                    "Arka plan komut çevirisi ve bellek tazeleme thread sayısını işlemcinize göre otomatik ayarlar.",
+                    "Scales background translation and refresh worker pools to avoid oversubscribing smaller CPUs.",
+                    true
+                ),
+                new OptionDef(
+                    "priority", "İşlemci Önceliği", "Process Priority", "above",
+                    new string[] { "above", "high", "normal" },
+                    new string[] { "Normalin Üstü (Önerilen)", "Yüksek (High)", "Normal" },
+                    new string[] { "Above Normal (Recommended)", "High", "Normal" },
+                    "Arka plan programlarının kare hazırlama süresini etkilemesini azaltır.",
+                    "Reduces background OS interference during frame submission.",
+                    true
+                ),
+                new OptionDef(
+                    "turkish", "Türkçe Dil Paketi", "Turkish Localization Pack", "1",
                     new string[] { "1", "0" },
                     new string[] {
-                        "Açık — Tam Türkçe (447.513 Çevrilmiş Metin, Ayarlar -> Dil -> Türkçe)",
-                        "Kapalı — Orijinal İngilizce"
+                        "Açık — Tam Türkçe (overrides.pack Varsa)",
+                        "Kapalı — Orijinal Dil"
                     },
-                    "Orijinal .rpf dosyalarına dokunmadan DirectStorage üzerinden canlı Tam Türkçe dil paketini yükler."
+                    new string[] {
+                        "On — Live Turkish Pack (If overrides.pack Present)",
+                        "Off — Original Game Language"
+                    },
+                    "Orijinal .rpf dosyalarına dokunmadan overrides.pack varsa canlı Türkçe yamayı yükler.",
+                    "Loads live Turkish overrides from overrides.pack without modifying game files.",
+                    true
                 ),
                 new OptionDef(
-                    "profile", "Oyun Kayıt Profili (Save)", "1",
-                    new string[] { "1", "2", "3", "4" },
+                    "sparse_win", "Seyrek Pencere Belleği", "Sparse Window Memory", "0",
+                    new string[] { "0", "overflow", "all" },
                     new string[] {
-                        "Profil 1 — Ana Kayıtlarım (Otomatik Yedekli)",
-                        "Profil 2 — Bağımsız Test Kaydı 2",
-                        "Profil 3 — Bağımsız Kayıt 3",
-                        "Profil 4 — Bağımsız Kayıt 4"
+                        "Kapalı — Standart Pencere (Önerilen)",
+                        "Taşan Pencereler — Dengeli RAM Tasarrufu",
+                        "Tüm Pencereler (Deneysel)"
                     },
-                    "Profil 1 mevcut ana oyun kaydınızı kullanır. Diğer profiller birbirinden tamamen bağımsız ayrı kayıt klasörleri açar."
+                    new string[] {
+                        "Off — Standard Windows (Recommended)",
+                        "Overflow — Balanced RAM Savings",
+                        "All Windows (Experimental)"
+                    },
+                    "64 KiB seyrek bloklarla bellek pencereleri ayırır (VICTORY_SPARSE_WINDOWS).",
+                    "Allocates LOOSE shadow windows with 64 KiB sparse backing (VICTORY_SPARSE_WINDOWS).",
+                    true
                 ),
                 new OptionDef(
-                    "priority", "İşlemci (CPU) Önceliği", "above",
-                    new string[] { "above", "high", "normal" },
-                    new string[] {
-                        "Normalin Üstü (Önerilen)",
-                        "Yüksek (High)",
-                        "Normal"
-                    },
-                    "Arka plan işlemlerinin kare hazırlama süresini etkilememesi için PMex işlem önceliğini belirler."
+                    "gpu_resident", "GPU Yerleşik Bellek (Deneysel)", "GPU-Resident Memory (Exp.)", "0",
+                    new string[] { "0", "1" },
+                    new string[] { "Kapalı — Klasik Kopyalama (Önerilen)", "Açık (Deneysel)" },
+                    new string[] { "Off — Classic Shadow Copies (Recommended)", "On (Experimental)" },
+                    "GPU bloklarını kartta tutarak kopya yükünü azaltmayı dener (VICTORY_GPU_RESIDENT).",
+                    "Keeps active GPU 64 KiB blocks card-resident to reduce copies (VICTORY_GPU_RESIDENT).",
+                    true
+                ),
+                new OptionDef(
+                    "gpu_ro_split", "GPU Salt-Okunur Bölme (Deneysel)", "GPU Read-Only Split (Exp.)", "0",
+                    new string[] { "0", "1" },
+                    new string[] { "Kapalı (Önerilen)", "Açık (Deneysel)" },
+                    new string[] { "Off (Recommended)", "On (Experimental)" },
+                    "Salt-okunur GPU bölgelerini geri kopyalamadan hariç tutar (VICTORY_GPU_READONLY_SPLIT).",
+                    "Excludes console GPU read-only ranges from readback merge (VICTORY_GPU_READONLY_SPLIT).",
+                    true
+                ),
+                new OptionDef(
+                    "bar_windows", "ReBAR Pencereler (Deneysel)", "ReBAR Windows (Exp.)", "0",
+                    new string[] { "0", "512" },
+                    new string[] { "Kapalı (Önerilen)", "Açık — 512 MB ReBAR (Deneysel)" },
+                    new string[] { "Off (Recommended)", "On — 512 MB ReBAR (Experimental)" },
+                    "Pencereleri doğrudan ReBAR VRAM üzerine koyar (VICTORY_WINDOWS_BAR_MB).",
+                    "Places memory windows into CPU-visible ReBAR VRAM (VICTORY_WINDOWS_BAR_MB).",
+                    true
                 )
             };
-        }
-
-        void LoadSelections()
-        {
-            suppressEvents = true;
-            foreach (OptionDef opt in options)
-            {
-                ComboBox cb = combos[opt.Key];
-                string saved = store.Get(opt.Key, opt.DefaultVal);
-                int idx = Array.IndexOf(opt.Values, saved);
-                cb.SelectedIndex = idx >= 0 ? idx : Array.IndexOf(opt.Values, opt.DefaultVal);
-            }
-            UpdateDependentStates();
-            suppressEvents = false;
         }
 
         void UpdateDependentStates()
         {
             bool dlssOn = SelectedVal("dlss") != "off";
             combos["framegen"].Enabled = dlssOn;
+            bool bvhOn = SelectedVal("bvh_rt") != "0";
+            combos["rtgi"].Enabled = !bvhOn;
+            combos["ambient"].Enabled = !bvhOn;
         }
 
         string SelectedVal(string key)
@@ -488,16 +1268,18 @@ namespace PMexLauncher
                 store.Set(opt.Key, opt.Values[cb.SelectedIndex]);
                 store.Save();
             }
+            customStatusText = null;
             UpdateDependentStates();
-            hintLabel.Text = opt.Hint;
+            UpdateStatusLine();
+            lastFocusedOpt = opt;
+            hintLabel.Text = opt.GetHint(isTr);
         }
 
         string CurrentDataDir()
         {
             string prof = SelectedVal("profile");
-            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             if (prof == "1")
-                return Path.Combine(local, "victory", "data");
+                return Path.Combine(localAppData, "victory", "data");
             return Path.Combine(Store.HomeDir, "data-profile" + prof);
         }
 
@@ -521,8 +1303,8 @@ namespace PMexLauncher
                 );
                 IShellLinkW link = (IShellLinkW)new ShellLinkObject();
                 link.SetPath(Application.ExecutablePath);
-                link.SetWorkingDirectory(binDir);
-                link.SetDescription("PMex Başlatıcı");
+                link.SetWorkingDirectory(exeDir);
+                link.SetDescription("PMex Launcher");
                 ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Save(lnkPath, false);
                 return true;
             }
@@ -568,7 +1350,9 @@ namespace PMexLauncher
         {
             try
             {
-                string sm = Path.Combine(rootDir, "smooth-motion.ps1");
+                string sm = Path.Combine(baseDir, "smooth-motion.ps1");
+                if (!File.Exists(sm) && parentOfBase != null)
+                    sm = Path.Combine(parentOfBase, "smooth-motion.ps1");
                 if (!File.Exists(sm)) return;
                 ProcessStartInfo psi = new ProcessStartInfo(
                     "powershell.exe",
@@ -592,7 +1376,10 @@ namespace PMexLauncher
                 {
                     MessageBox.Show(
                         this,
-                        "Oyun şu anda zaten çalışıyor (" + procName + ".exe).\nYeni ayarlarla başlatmak için önce açık olan oyun penceresini kapatın.",
+                        T(
+                            "Oyun şu anda zaten çalışıyor (" + procName + ".exe).\nYeni ayarlarla başlatmak için önce açık olan pencereyi kapatın.",
+                            "Game is already running (" + procName + ".exe).\nClose the active window before launching with new settings."
+                        ),
                         "PMex",
                         MessageBoxButtons.OK,
                         MessageBoxIcon.Warning
@@ -601,22 +1388,77 @@ namespace PMexLauncher
                 }
             }
 
-            string pmexExe = Path.Combine(binDir, "PMex.exe");
-            string gameDir = Path.Combine(rootDir, "game");
-            string gameExe = Path.Combine(gameDir, "game_scarlett_master.exe");
-            string configToml = Path.Combine(pmexRepo, "victory.toml");
-            string streamlineDir = Path.Combine(pmexRepo, "nvidia-sdk", "Streamline", "bin", "x64");
-            string cacheDir = Path.Combine(Store.HomeDir, "cache");
-
-            if (!File.Exists(pmexExe))
+            string pmexExe = FindPmexExe();
+            if (pmexExe == null)
             {
-                MessageBox.Show(this, "PMex.exe bulunamadı:\n" + pmexExe, "PMex", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(
+                    this,
+                    T(
+                        "PMex.exe bulunamadı.\nBaşlatıcıyla aynı klasörde (veya bin\\ içinde) PMex.exe olmalıdır.",
+                        "PMex.exe was not found.\nMake sure PMex.exe is next to PMexLauncher.exe (or in bin\\)."
+                    ),
+                    "PMex",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error
+                );
                 return;
             }
-            if (!File.Exists(gameExe))
+
+            string gameExe = FindGameExe();
+            if (gameExe == null)
             {
-                MessageBox.Show(this, "Oyun dosyası bulunamadı:\n" + gameExe, "PMex", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                return;
+                DialogResult pickRes = MessageBox.Show(
+                    this,
+                    T(
+                        "Oyun dosyası (game_scarlett_master.exe) otomatik bulunamadı.\nŞimdi gözatıp seçmek ister misiniz?",
+                        "game_scarlett_master.exe was not found automatically.\nWould you like to browse and select it now?"
+                    ),
+                    "PMex",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question
+                );
+                if (pickRes != DialogResult.Yes || !BrowseGameExe()) return;
+                gameExe = FindGameExe();
+                if (gameExe == null) return;
+            }
+
+            string dlss = SelectedVal("dlss");
+            string fg = dlss == "off" ? "off" : SelectedVal("framegen");
+            string streamlineDir = FindStreamlineDir();
+            string fsrDir = FindFsrDir();
+
+            if (dlss != "off" && streamlineDir == null)
+            {
+                DialogResult r = MessageBox.Show(
+                    this,
+                    T(
+                        "DLSS seçili ancak NVIDIA Streamline SDK bulunamadı.\n\n• Evet: Şimdi resmi NVIDIA GitHub üzerinden indir (~70 MB)\n• Hayır: DLSS / FrameGen olmadan devam et\n• İptal: Geri dön",
+                        "DLSS is selected, but NVIDIA Streamline SDK was not found.\n\n• Yes: Download from official NVIDIA GitHub now (~70 MB)\n• No: Continue without DLSS / FrameGen\n• Cancel: Go back"
+                    ),
+                    "PMex — NVIDIA DLSS SDK",
+                    MessageBoxButtons.YesNoCancel,
+                    MessageBoxIcon.Question
+                );
+                if (r == DialogResult.Cancel) return;
+                if (r == DialogResult.Yes) { DownloadSdkAsync("dlss"); return; }
+                dlss = "off";
+                fg = "off";
+            }
+            else if (fg == "fsr2x" && fsrDir == null)
+            {
+                DialogResult r = MessageBox.Show(
+                    this,
+                    T(
+                        "AMD FSR 3 FrameGen seçili ancak FidelityFX SDK bulunamadı.\n\n• Evet: Şimdi resmi AMD GitHub üzerinden indir (~30 MB)\n• Hayır: FrameGen olmadan devam et\n• İptal: Geri dön",
+                        "AMD FSR 3 FrameGen is selected, but FidelityFX SDK was not found.\n\n• Yes: Download from official AMD GitHub now (~30 MB)\n• No: Continue without FrameGen\n• Cancel: Go back"
+                    ),
+                    "PMex — AMD FSR 3 SDK",
+                    MessageBoxButtons.YesNoCancel,
+                    MessageBoxIcon.Question
+                );
+                if (r == DialogResult.Cancel) return;
+                if (r == DialogResult.Yes) { DownloadSdkAsync("fsr"); return; }
+                fg = "off";
             }
 
             store.Save();
@@ -624,25 +1466,38 @@ namespace PMexLauncher
             string resChoice = SelectedVal("resolution");
             bool seriesS = resChoice == "series-s";
             string resArg = seriesS ? "1440" : resChoice;
-            string dlss = SelectedVal("dlss");
-            string fg = dlss == "off" ? "off" : SelectedVal("framegen");
             string display = SelectedVal("display");
             string fps = SelectedVal("fps");
             string fpsLine = SelectedVal("fps_line");
             string textures = SelectedVal("textures");
+            string bvhRt = SelectedVal("bvh_rt");
+            bool bvhOn = bvhRt != "0";
+            string bvhCardMb = bvhRt == "ram" ? "0" : bvhRt;
             string rtgi = SelectedVal("rtgi");
             string ambient = SelectedVal("ambient");
             string vram = SelectedVal("vram");
+            string cpuMode = SelectedVal("cpu_threads");
+            int[] threads = ResolveThreads(cpuMode);
+            string sparseWin = SelectedVal("sparse_win");
+            string gpuResident = SelectedVal("gpu_resident");
+            string gpuRoSplit = SelectedVal("gpu_ro_split");
+            string barWindows = SelectedVal("bar_windows");
             string turkish = SelectedVal("turkish");
             string profile = SelectedVal("profile");
             string priority = SelectedVal("priority");
 
+            string gameDir = Path.GetDirectoryName(gameExe);
+            string cacheDir = Path.Combine(Store.HomeDir, "cache");
             string dataDir = CurrentDataDir();
+            string configToml = FindConfigToml();
+            string trPack = FindTurkishPack();
+
             Directory.CreateDirectory(Store.HomeDir);
             Directory.CreateDirectory(cacheDir);
             Directory.CreateDirectory(dataDir);
 
-            statusLabel.Text = "Kayıt yedekleniyor ve PMex hazırlanıyor...";
+            customStatusText = T("Kayıt yedekleniyor ve PMex hazırlanıyor...", "Backing up saves and launching PMex...");
+            UpdateStatusLine();
             Application.DoEvents();
 
             BackupSaves(dataDir, profile);
@@ -651,7 +1506,6 @@ namespace PMexLauncher
             string fgMenuVal = fg == "off" ? "0" : "2";
             string fgTypeVal = fg == "fsr2x" ? "fsr" : "dlss";
 
-            // Sync F1 menu settings file so F1 menu matches launcher choices 100%
             string settingsFile = Path.Combine(Store.HomeDir, "victory-settings.txt");
             List<string> menuLines = new List<string>();
             menuLines.Add("# Saved by PMex Launcher; synced with F1 PMEX SETTINGS.");
@@ -663,25 +1517,57 @@ namespace PMexLauncher
             menuLines.Add("VICTORY_MENU_FPS=" + fps);
             menuLines.Add("VICTORY_FULLSCREEN=" + (display == "fullscreen" ? "1" : ""));
             menuLines.Add("VICTORY_FPS_LINE=" + fpsLine);
+            menuLines.Add("VICTORY_BVH_BUILDER=" + (bvhOn ? "1" : ""));
+            menuLines.Add("VICTORY_MEMORY_CARD_MB=" + (bvhOn ? bvhCardMb : ""));
             menuLines.Add("VICTORY_RTGI=" + rtgi);
             menuLines.Add("VICTORY_AMBIENT=" + ambient);
             menuLines.Add("VICTORY_MOUSE_LOOK=1");
             menuLines.Add("VICTORY_MOUSE_SENS=1.0");
             menuLines.Add("VICTORY_PLACED_ORDER=1");
-            menuLines.Add("VICTORY_WIDE_THREADS=6");
+            menuLines.Add("VICTORY_PIPELINE_WAIT_MS=16");
             menuLines.Add("VICTORY_THIN_BAKE=2");
             menuLines.Add("VICTORY_TEXTURES_IN_PC=1");
             menuLines.Add("VICTORY_FIRST_HOLD=1");
             menuLines.Add("VICTORY_FAULT_UNLOCKED=1");
             menuLines.Add("VICTORY_LEVELS_ON_DEMAND=" + (textures == "ondemand" ? "1" : "0"));
-            menuLines.Add("VICTORY_THIN_THREADS=12");
-            menuLines.Add("VICTORY_UNDER_THREADS=8");
-            menuLines.Add("VICTORY_LAND_THREADS=6");
+            menuLines.Add("VICTORY_SPARES_BY_HEADROOM=1");
+            menuLines.Add("VICTORY_SLOT_EVICT=1");
+            menuLines.Add("VICTORY_BUDGET_PACK=1");
+            menuLines.Add("VICTORY_ALLOCATOR_TRIM=1");
+            menuLines.Add("VICTORY_THIN_THREADS=" + threads[0]);
+            menuLines.Add("VICTORY_WIDE_THREADS=" + threads[1]);
+            menuLines.Add("VICTORY_UNDER_THREADS=" + threads[2]);
+            menuLines.Add("VICTORY_LAND_THREADS=" + threads[3]);
+            menuLines.Add("VICTORY_REFRESH_SET=1");
+            menuLines.Add("VICTORY_TITLE_WRITE_RANGE=1");
+            menuLines.Add("VICTORY_UNDER_PARTS=1");
+            menuLines.Add("VICTORY_SEND_THREAD=1");
+            menuLines.Add("VICTORY_REFRESH_PROBE_US=300");
+            menuLines.Add("VICTORY_DECLARE_ACROSS_LISTS=1");
+            menuLines.Add("VICTORY_CARD_UAV_POOL=1");
+            menuLines.Add("VICTORY_BAR_HEAP_POOL=1");
+            menuLines.Add("VICTORY_ASYNC_PSO_SAVE=1");
+            menuLines.Add("VICTORY_TEXTURE_RETRY=1");
+            menuLines.Add("VICTORY_TEXSPK_PASS_MS=20");
+            menuLines.Add("VICTORY_TEXTURE_CATCHUP=1");
+            menuLines.Add("VICTORY_TEXTURE_ROOM_PERCENT=88");
+            menuLines.Add("VICTORY_SWEEP_WRAP=1");
+            menuLines.Add("VICTORY_CUT_TABLES=1");
+            menuLines.Add("VICTORY_LIST_ALIAS_EXACT=1");
             if (vram != "auto")
             {
                 int vramMb = int.Parse(vram) * 1024;
                 menuLines.Add("VICTORY_VRAM_BUDGET_MB=" + vramMb);
             }
+            menuLines.Add("VICTORY_SPARSE_WINDOWS=" + sparseWin);
+            if (sparseWin != "0")
+            {
+                menuLines.Add("VICTORY_SPARSE_WINDOWS_MB=1024");
+            }
+            menuLines.Add("VICTORY_GPU_RESIDENT=" + gpuResident);
+            menuLines.Add("VICTORY_GPU_READONLY_SPLIT=" + gpuRoSplit);
+            menuLines.Add("VICTORY_WINDOWS_BAR_MB=" + barWindows);
+            menuLines.Add("VICTORY_ALLOCATOR_TRIM_S=10");
             File.WriteAllLines(settingsFile, menuLines.ToArray(), new UTF8Encoding(false));
 
             List<string> args = new List<string>();
@@ -695,20 +1581,46 @@ namespace PMexLauncher
             args.Add("--fps"); args.Add(fps);
 
             args.Add("--set"); args.Add("VICTORY_FPS_LINE=" + fpsLine);
+            if (bvhOn)
+            {
+                args.Add("--set"); args.Add("VICTORY_BVH_BUILDER=1");
+                args.Add("--set"); args.Add("VICTORY_MEMORY_CARD_MB=" + bvhCardMb);
+            }
             args.Add("--set"); args.Add("VICTORY_RTGI=" + rtgi);
             args.Add("--set"); args.Add("VICTORY_AMBIENT=" + ambient);
             args.Add("--set"); args.Add("VICTORY_MOUSE_LOOK=1");
             args.Add("--set"); args.Add("VICTORY_MOUSE_SENS=1.0");
             args.Add("--set"); args.Add("VICTORY_PLACED_ORDER=1");
-            args.Add("--set"); args.Add("VICTORY_WIDE_THREADS=6");
+            args.Add("--set"); args.Add("VICTORY_PIPELINE_WAIT_MS=16");
             args.Add("--set"); args.Add("VICTORY_THIN_BAKE=2");
             args.Add("--set"); args.Add("VICTORY_TEXTURES_IN_PC=1");
             args.Add("--set"); args.Add("VICTORY_FIRST_HOLD=1");
             args.Add("--set"); args.Add("VICTORY_FAULT_UNLOCKED=1");
             args.Add("--set"); args.Add("VICTORY_LEVELS_ON_DEMAND=" + (textures == "ondemand" ? "1" : "0"));
-            args.Add("--set"); args.Add("VICTORY_THIN_THREADS=12");
-            args.Add("--set"); args.Add("VICTORY_UNDER_THREADS=8");
-            args.Add("--set"); args.Add("VICTORY_LAND_THREADS=6");
+            args.Add("--set"); args.Add("VICTORY_SPARES_BY_HEADROOM=1");
+            args.Add("--set"); args.Add("VICTORY_SLOT_EVICT=1");
+            args.Add("--set"); args.Add("VICTORY_BUDGET_PACK=1");
+            args.Add("--set"); args.Add("VICTORY_ALLOCATOR_TRIM=1");
+            args.Add("--set"); args.Add("VICTORY_THIN_THREADS=" + threads[0]);
+            args.Add("--set"); args.Add("VICTORY_WIDE_THREADS=" + threads[1]);
+            args.Add("--set"); args.Add("VICTORY_UNDER_THREADS=" + threads[2]);
+            args.Add("--set"); args.Add("VICTORY_LAND_THREADS=" + threads[3]);
+            args.Add("--set"); args.Add("VICTORY_REFRESH_SET=1");
+            args.Add("--set"); args.Add("VICTORY_TITLE_WRITE_RANGE=1");
+            args.Add("--set"); args.Add("VICTORY_UNDER_PARTS=1");
+            args.Add("--set"); args.Add("VICTORY_SEND_THREAD=1");
+            args.Add("--set"); args.Add("VICTORY_REFRESH_PROBE_US=300");
+            args.Add("--set"); args.Add("VICTORY_DECLARE_ACROSS_LISTS=1");
+            args.Add("--set"); args.Add("VICTORY_CARD_UAV_POOL=1");
+            args.Add("--set"); args.Add("VICTORY_BAR_HEAP_POOL=1");
+            args.Add("--set"); args.Add("VICTORY_ASYNC_PSO_SAVE=1");
+            args.Add("--set"); args.Add("VICTORY_TEXTURE_RETRY=1");
+            args.Add("--set"); args.Add("VICTORY_TEXSPK_PASS_MS=20");
+            args.Add("--set"); args.Add("VICTORY_TEXTURE_CATCHUP=1");
+            args.Add("--set"); args.Add("VICTORY_TEXTURE_ROOM_PERCENT=88");
+            args.Add("--set"); args.Add("VICTORY_SWEEP_WRAP=1");
+            args.Add("--set"); args.Add("VICTORY_CUT_TABLES=1");
+            args.Add("--set"); args.Add("VICTORY_LIST_ALIAS_EXACT=1");
             args.Add("--set"); args.Add("VICTORY_TURKISH=" + turkish);
             if (display == "fullscreen")
             {
@@ -719,21 +1631,40 @@ namespace PMexLauncher
                 int vramMb = int.Parse(vram) * 1024;
                 args.Add("--set"); args.Add("VICTORY_VRAM_BUDGET_MB=" + vramMb);
             }
+            args.Add("--set"); args.Add("VICTORY_SPARSE_WINDOWS=" + sparseWin);
+            if (sparseWin != "0")
+            {
+                args.Add("--set"); args.Add("VICTORY_SPARSE_WINDOWS_MB=1024");
+            }
+            args.Add("--set"); args.Add("VICTORY_GPU_RESIDENT=" + gpuResident);
+            args.Add("--set"); args.Add("VICTORY_GPU_READONLY_SPLIT=" + gpuRoSplit);
+            args.Add("--set"); args.Add("VICTORY_WINDOWS_BAR_MB=" + barWindows);
+            args.Add("--set"); args.Add("VICTORY_ALLOCATOR_TRIM_S=10");
             if (profile != "1")
             {
                 args.Add("--set"); args.Add("\"VICTORY_GAMERTAG=Player " + profile + "\"");
             }
 
             ProcessStartInfo psi = new ProcessStartInfo(pmexExe, string.Join(" ", args.ToArray()));
-            psi.WorkingDirectory = pmexRepo;
+            psi.WorkingDirectory = baseDir;
             psi.UseShellExecute = false;
             psi.EnvironmentVariables["VICTORY_HOME"] = Store.HomeDir;
-            psi.EnvironmentVariables["VICTORY_CONFIG"] = configToml;
             psi.EnvironmentVariables["VICTORY_GAME_DIR"] = gameDir;
             psi.EnvironmentVariables["VICTORY_CACHE_DIR"] = cacheDir;
             psi.EnvironmentVariables["VICTORY_DATA_DIR"] = dataDir;
-            psi.EnvironmentVariables["VICTORY_STREAMLINE_DIR"] = streamlineDir;
             psi.EnvironmentVariables["VICTORY_TURKISH"] = turkish;
+            if (configToml != null)
+            {
+                psi.EnvironmentVariables["VICTORY_CONFIG"] = configToml;
+            }
+            if (streamlineDir != null)
+            {
+                psi.EnvironmentVariables["VICTORY_STREAMLINE_DIR"] = streamlineDir;
+            }
+            if (trPack != null && turkish == "1")
+            {
+                psi.EnvironmentVariables["VICTORY_TURKISH_PACK"] = trPack;
+            }
 
             try
             {
@@ -754,7 +1685,7 @@ namespace PMexLauncher
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, "Oyun başlatılamadı:\n" + ex.Message, "PMex", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(this, T("Oyun başlatılamadı:\n", "Failed to launch game:\n") + ex.Message, "PMex", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
     }

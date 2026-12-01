@@ -2,4 +2,6 @@
 xtask = "run --quiet --package xtask --"
 
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-cpu=native"]
+# Portable AVX2 baseline across Intel Haswell (2013+) and AMD Ryzen (1000+) CPUs.
+# Local devs can override via RUSTFLAGS="-C target-cpu=native".
+rustflags = ["-C", "target-cpu=x86-64-v3"]

@@ -637,24 +637,77 @@ pub(crate) fn pipeline(
     Ok(pso)
 }
 
+/// The least time between two non-forced saves.
+const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// Adapted from Whiplash-NVIDIA (GPL-3.0-or-later):
+/// Whether non-forced pipeline library saves run on a dedicated background
+/// thread (`VICTORY_ASYNC_PSO_SAVE=1`; off unless set). Forced shutdown saves
+/// (`save(true)`) always stay synchronous.
+fn async_save() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_PSO_SAVE").is_some_and(|v| v == "1"))
+}
+
 /// Writes the library and the early list if pipelines were added since the
-/// last save and `SAVE_EVERY` has passed (or `now`).
+/// last save and [`SAVE_EVERY`] has passed (or `now`). Forced saves
+/// (`now == true`, e.g. shutdown) always run synchronously before returning.
 pub(crate) fn save(now: bool) {
+    save_inner(now, now);
+}
+
+fn save_inner(force_now: bool, sync_only: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+    static BUSY: AtomicBool = AtomicBool::new(false);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
+    let background = async_save() && !sync_only;
+    if !USED_CHANGED.load(Ordering::Relaxed) && library.added.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    if background && BUSY.load(Ordering::Acquire) {
+        return;
+    }
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
+        if !force_now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
             return;
         }
         *last = Some(std::time::Instant::now());
     }
+    if background {
+        if BUSY.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if std::thread::Builder::new()
+            .name("victory-pso-save".into())
+            .spawn(move || {
+                struct Done;
+                impl Drop for Done {
+                    fn drop(&mut self) {
+                        BUSY.store(false, Ordering::Release);
+                    }
+                }
+                let _done = Done;
+                save_files(dir, library);
+            })
+            .is_ok()
+        {
+            return;
+        }
+        BUSY.store(false, Ordering::Release);
+    }
+    save_files(dir, library);
+}
+
+fn save_files(dir: &std::path::Path, library: &Library) {
+    static SAVE_IO: Mutex<()> = Mutex::new(());
+    let _io = SAVE_IO.lock().unwrap_or_else(|e| e.into_inner());
     if let Err(e) = std::fs::create_dir_all(dir) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
     }
-    let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
+    // Per-process staging file so concurrent saves never collide.
+    let tmp = dir.join(format!("{LIBRARY_FILE}.tmp-{}", std::process::id()));
     // The bytes of the library written to `tmp`; 0 when no pipeline was
     // added: the library on disk is then what it was, and only the early
     // list is written (a title pipeline first drawn with wrote all 1,352 MB
